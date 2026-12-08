@@ -1,0 +1,3 @@
+# Generated VS Code extension staging copy and install packages
+/extension/
+*.vsix
