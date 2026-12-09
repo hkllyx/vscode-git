@@ -1,7 +1,7 @@
 'use strict';
 
 const { t } = require('../i18n');
-const { BranchError, formatTracking, shortOid } = require('../util/format');
+const { BranchError, shortOid } = require('../util/format');
 const { refSections, sectionRefs, refAppearance } = require('../views/refPresentation');
 
 const actions = new Map(Object.entries({
@@ -25,10 +25,13 @@ function branchRow(item, head) {
   const nonCommitTag = item.kind === 'tag' && !item.oid;
   const kind = current ? 'current' : nonCommitTag ? 'tagobject' : item.oid ? item.kind : undefined;
   const tooltip = [refTooltip(item.name, item.upstream?.tracking), item.upstreamGone && t('branch.upstreamGone')].filter(Boolean).join('\n');
+  const { ahead, behind } = !item.upstreamGone && item.trackingCount || {};
+  const trackingBadges = [ahead && `↑${ahead}`, behind && `↓${behind}`].filter(Boolean);
   return {
     ref: item.ref, label: item.name, kind, icon, tooltip,
     accessibleLabel: [tooltip, current && t('branch.current'), nonCommitTag && t('branch.nonCommit')].filter(Boolean).join('\n'),
-    description: item.upstreamGone ? '⚠' : nonCommitTag ? t('branch.nonCommit') : formatTracking(item.trackingCount)
+    description: item.upstreamGone ? '⚠' : nonCommitTag ? t('branch.nonCommit') : undefined,
+    trackingBadges: trackingBadges.length ? trackingBadges : undefined
   };
 }
 

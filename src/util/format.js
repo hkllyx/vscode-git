@@ -7,10 +7,6 @@ const shortOid = oid => oid?.slice(0, 8) || '';
 const compareName = (a, b) => a === b ? 0 : a < b ? -1 : 1;
 const stripLineEnd = text => text.replace(/\r?\n$/, '');
 
-function formatTracking(count) {
-  return count ? [count.ahead ? `↑${count.ahead}` : '', count.behind ? `↓${count.behind}` : ''].filter(Boolean).join(' ') : '';
-}
-
 function redact(text) {
   const hiddenUrl = () => t('git.redactedUrl');
   return String(text || '')
@@ -32,4 +28,4 @@ function errorText(error) {
   return redact(error?.message) || t('git.unknownError');
 }
 
-module.exports = { isOid, shortOid, compareName, stripLineEnd, formatTracking, redact, errorText, BranchError };
+module.exports = { isOid, shortOid, compareName, stripLineEnd, redact, errorText, BranchError };
