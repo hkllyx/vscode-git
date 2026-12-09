@@ -411,7 +411,9 @@ class GraphController {
     const current = this.worktreeSnapshot;
     if (current?.repo === repo && current.oid === oid && current.version === version && !current.request.signal.aborted) return current.pending;
     const request = this.start('worktree');
-    const pending = Promise.resolve().then(() => repo.reads.worktreeFiles(oid, { signal: request.signal }));
+    const pending = Promise.resolve().then(() => repo.reads.worktreeFiles(oid, {
+      signal: request.signal, detectUntrackedRenames: true
+    }));
     const snapshot = this.worktreeSnapshot = { repo, oid, version, request, pending };
     try { return await pending; }
     catch (error) {

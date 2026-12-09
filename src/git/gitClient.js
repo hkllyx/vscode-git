@@ -49,10 +49,13 @@ class GitClient {
   }
 
   async query(args, { signal, input, timeout = 30_000, maxBuffer = 24 * 1024 * 1024, write = false,
-    offline = false, localFetch = false, indexFile, author, noEditor = false, acceptEditorMessage = false } = {}) {
+    offline = false, localFetch = false, indexFile, objectDirectory, alternateObjectDirectory,
+    author, noEditor = false, acceptEditorMessage = false } = {}) {
     signal?.throwIfAborted();
     const env = gitEnv(!write || offline);
     if (indexFile) env.GIT_INDEX_FILE = indexFile;
+    if (objectDirectory) env.GIT_OBJECT_DIRECTORY = objectDirectory;
+    if (alternateObjectDirectory) env.GIT_ALTERNATE_OBJECT_DIRECTORIES = JSON.stringify(alternateObjectDirectory);
     if (author) Object.assign(env, { GIT_AUTHOR_NAME: author.name, GIT_AUTHOR_EMAIL: author.email, GIT_AUTHOR_DATE: author.date });
     if (noEditor || acceptEditorMessage) Object.assign(env, { GIT_EDITOR: acceptEditorMessage ? 'true' : 'false', GIT_SEQUENCE_EDITOR: 'false' });
     if (localFetch) {

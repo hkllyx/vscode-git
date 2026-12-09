@@ -923,7 +923,7 @@ test('the Git panel contributes a single Webview with the expected native branch
 test('current branch history shows a shared Uncommitted Changes row before HEAD without consuming a page slot', async t => {
   const f = await fixture(t);
   const local = await f.repo('current-worktree');
-  const base = await local.commit('initial', { 'staged.txt': 'old', 'tracked.txt': 'old', '.gitignore': 'ignored.txt\n' });
+  const base = await local.commit('initial', { 'staged.txt': 'old', 'tracked.txt': 'old', 'old-name.txt': 'move me', '.gitignore': 'ignored.txt\n' });
   const oid = await local.commit('newest');
   await local.git('branch', 'topic'); // Same OID does not make it the checked-out branch.
   await local.git('update-ref', 'refs/remotes/origin/main', oid);
@@ -932,6 +932,7 @@ test('current branch history shows a shared Uncommitted Changes row before HEAD 
   await local.git('add', '--', 'staged.txt');
   await local.write('tracked.txt', 'saved but unstaged');
   await local.write('new.txt', 'untracked');
+  await require('node:fs/promises').rename(path.join(local.dir, 'old-name.txt'), path.join(local.dir, 'moved.txt'));
   await local.write('ignored.txt', 'ignored');
   const originalPage = local.reads.historyPage.bind(local.reads);
   local.reads.historyPage = options => originalPage({ ...options, limit: 1 });
@@ -947,14 +948,15 @@ test('current branch history shows a shared Uncommitted Changes row before HEAD 
   controller.resume();
   const send = (type, data) => controller.onMessage({ type, generation: controller.generation, repoId: repo.id, ...data });
   const virtual = `worktree:${oid}`;
-  await waitFor(() => controller.selectionPacket?.files?.length === 3, 'local file diff');
+  await waitFor(() => controller.selectionPacket?.files?.length === 4, 'local file diff');
   assert.deepEqual(controller.rows.map(row => row.oid), [virtual, oid]);
   assert.equal(controller.rows[0].subject, message('history.workingTreeCommit'));
   assert.deepEqual(controller.rows[0].graph.edges.map(edge => edge.oid), [oid]);
   assert.equal(controller.rows[1].graph.incoming, true);
   assert.equal(controller.selectionPacket.detail, undefined);
   assert.deepEqual(controller.selectionPacket.files.map(file => [file.path, file.status]).sort(),
-    [['new.txt', 'A'], ['staged.txt', 'M'], ['tracked.txt', 'M']]);
+    [['moved.txt', 'R'], ['new.txt', 'A'], ['staged.txt', 'M'], ['tracked.txt', 'M']]);
+  assert.equal(controller.selectionPacket.files.find(file => file.path === 'moved.txt').from, 'old-name.txt');
   const file = controller.selectionPacket.files.find(file => file.path === 'tracked.txt');
   assert.equal(file.apply, false);
   await send('openDiff', { token: file.id });

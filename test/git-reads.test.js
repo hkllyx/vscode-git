@@ -292,6 +292,40 @@ test('working tree comparison shows saved tracked and non-ignored untracked chan
   assert.deepEqual(await repo.reads.head(), { ref: 'refs/heads/main', oid: head });
 });
 
+test('working tree detects untracked moves without changing the real index or object store', async t => {
+  const f = await fixture(t);
+  const repo = await f.repo('worktree-renames');
+  const before = 'package old.pkg;\npublic class Example {\n  public String value() { return "unchanged method body"; }\n}\n';
+  const after = before.replace('old.pkg', 'new.pkg');
+  const head = await repo.commit('base', { '.gitignore': '*.ignored\n', 'old pkg/Example.java': before,
+    'staged.txt': 'base', 'removed.txt': 'unrelated deleted data' });
+  await fs.unlink(path.join(repo.dir, 'old pkg/Example.java'));
+  await fs.unlink(path.join(repo.dir, 'removed.txt'));
+  await repo.write('new pkg/[Example].java', after);
+  await repo.write('new pkg/copy.ignored', before);
+  await repo.write('untouched.txt', 'unrelated untracked data');
+  await repo.write('staged.txt', 'keep the staged content');
+  await repo.git('add', '--', 'staged.txt');
+  await repo.write('staged.txt', 'keep the disk content too');
+  const index = path.join(repo.dirs.gitDir, 'index');
+  const indexBytes = await fs.readFile(index);
+  const objects = await repo.git('count-objects', '-v');
+  const status = await repo.git('status', '--porcelain=v2');
+  const opts = { detectUntrackedRenames: true };
+  const files = await repo.reads.worktreeFiles(head, opts);
+  const rename = files.find(file => file.status === 'R');
+  assert.equal(rename?.old.path, 'old pkg/Example.java');
+  assert.equal(rename?.new.path, 'new pkg/[Example].java');
+  assert.deepEqual(files.map(file => [file.status, file.path]), [['R', 'new pkg/[Example].java'],
+    ['D', 'removed.txt'], ['M', 'staged.txt'], ['A', 'untouched.txt']]);
+  assert.equal(await repo.reads.blob(rename.old), before);
+  assert.equal(await repo.reads.workingBlob(rename), after);
+  assert.deepEqual(await fs.readFile(index), indexBytes);
+  assert.equal(await repo.git('count-objects', '-v'), objects);
+  assert.equal(await repo.git('status', '--porcelain=v2'), status);
+  assert.equal(await repo.git('show', ':staged.txt'), 'keep the staged content');
+});
+
 test('working tree diff cannot open a path replaced by a junction or an out-of-tree path', async t => {
   const f = await fixture(t);
   const repo = await f.repo('worktree-diff');

@@ -2,6 +2,7 @@
 
 const fs = require('node:fs/promises');
 const { constants } = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { t } = require('../i18n');
@@ -12,6 +13,9 @@ const { regularMode, safeWorktreeFile } = require('./worktreePaths');
 const { isOid, shortOid, stripLineEnd, BranchError } = require('../util/format');
 
 const DIFF = ['-r', '--raw', '-z', '--no-abbrev', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--find-renames', '-l1000'];
+const WORKTREE_DIFF = ['diff', ...DIFF, '--no-relative', '--no-color', '--ita-invisible-in-index'];
+const PRIVATE_INDEX = ['-c', 'core.splitIndex=false', '-c', 'core.sparseCheckout=false', '-c', 'index.sparse=false'];
+const MAX_RENAME_CANDIDATES = 200;
 const MAX_BLOB = 1024 * 1024;
 const PAGE_SIZE = 1000;
 
@@ -204,11 +208,12 @@ class GitReads {
 
   async worktreeFiles(oid, opts) {
     const [diff, untracked] = await Promise.all([
-      this.client.buffer(['diff', ...DIFF, '--no-relative', '--no-color', '--ita-invisible-in-index', assertOid(oid), '--'], opts),
+      this.client.buffer([...WORKTREE_DIFF, assertOid(oid), '--'], opts),
       this.client.buffer(['ls-files', '--others', '--exclude-standard', '-z', '--'], opts)
     ]);
-    const files = parseRawDiff(diff).map(file => ({ ...file, workingTree: true }));
+    const files = parseRawDiff(diff);
     const byPath = new Map(files.map((file, index) => [file.pathKey, index]));
+    const added = new Map();
     let start = 0;
     while (start < untracked.length) {
       opts?.signal?.throwIfAborted();
@@ -219,13 +224,63 @@ class GitReads {
       // ls-files represents an embedded repository as a directory, not a file.
       if (!raw.length || raw.at(-1) === 47) continue;
       const next = { path: filePath(raw), pathKey: raw.toString('base64'), mode: '100644' };
-      const index = byPath.get(next.pathKey);
-      const existing = files[index];
+      const existing = files[byPath.get(next.pathKey)];
       if (existing?.new) continue;
-      if (!existing) files.push({ path: next.path, pathKey: next.pathKey, status: 'A', new: next, workingTree: true });
-      else files[index] = { ...existing, status: 'M', new: next };
+      if (!existing) {
+        added.set(next.pathKey, files.length);
+        files.push({ path: next.path, pathKey: next.pathKey, status: 'A', new: next });
+      } else files[byPath.get(next.pathKey)] = { ...existing, status: 'M', new: next };
     }
-    return files;
+    if (opts?.detectUntrackedRenames && added.size && added.size < MAX_RENAME_CANDIDATES) {
+      const deleted = new Map(files.flatMap((file, index) => file.status === 'D' && regularMode(file.old?.mode)
+        ? [[file.pathKey, index]] : []));
+      if (deleted.size && added.size + deleted.size <= MAX_RENAME_CANDIDATES) {
+        const matches = await this.#untrackedRenames(oid, added, deleted, opts.signal);
+        for (const file of matches) {
+          files[deleted.get(file.old.pathKey)] = file;
+          files[added.get(file.new.pathKey)] = undefined;
+        }
+      }
+    }
+    return files.filter(Boolean).map(file => ({ ...file, workingTree: true }));
+  }
+
+  async #untrackedRenames(oid, added, deleted, signal) {
+    let directory;
+    try {
+      const paths = [];
+      for (const key of added.keys()) {
+        signal?.throwIfAborted();
+        try {
+          await safeWorktreeFile(this.client.root, key);
+          paths.push(Buffer.from(key, 'base64'), Buffer.from([0]));
+        } catch { /* Do not use special files or paths outside this worktree as candidates. */ }
+      }
+      if (!paths.length) return [];
+      const objects = await this.client.text(['rev-parse', '--git-path', 'objects'], { signal });
+      const parent = await fs.realpath(os.tmpdir());
+      directory = await fs.mkdtemp(path.join(parent, 'git-branch-renames-'));
+      const indexFile = path.join(directory, 'index');
+      const objectDirectory = path.join(directory, 'objects');
+      await fs.mkdir(objectDirectory);
+      const opts = { signal, indexFile, objectDirectory, alternateObjectDirectory: path.resolve(this.client.root, stripLineEnd(objects)) };
+      // Both the index and any object written by intent-to-add are isolated.
+      await this.client.buffer([...PRIVATE_INDEX, 'read-tree', oid], opts);
+      await this.client.buffer([...PRIVATE_INDEX, '--literal-pathspecs', 'add', '--intent-to-add', '--pathspec-from-file=-',
+        '--pathspec-file-nul'], { ...opts, input: Buffer.concat(paths) });
+      const matches = parseRawDiff(await this.client.buffer([...PRIVATE_INDEX, ...WORKTREE_DIFF, oid, '--'], opts));
+      return matches.filter(file => file.status === 'R' && deleted.has(file.old.pathKey) && added.has(file.new.pathKey) &&
+        regularMode(file.new.mode));
+    } catch {
+      // A failed optional match (for example, a file vanished) leaves the original A/D rows.
+      signal?.throwIfAborted();
+      return [];
+    } finally {
+      if (directory) {
+        const target = await fs.realpath(directory);
+        if (path.relative(directory, target) === '') await fs.rm(target, { recursive: true, force: true, maxRetries: 3 });
+      }
+    }
   }
 
   async workingBlob(change, signal) {
