@@ -10,13 +10,20 @@ const { compileFunction } = require('node:vm');
 const { formatCommitTime } = require('../media/commitTime');
 const { configureLocale, t: message } = require('../src/i18n');
 const { PAGE_SIZE } = require('../src/git/reads');
-const { BranchActivation } = require('../src/views/branchActivation');
+const { BranchView } = require('../src/panel/branchView');
 const { fixture } = require('../test-support/gitFixture');
 
 function loadWithMocks(filename, mocks) {
   const load = createRequire(filename);
   const module = { exports: {} };
-  compileFunction(readFileSync(filename, 'utf8'), ['require', 'module'], { filename })(id => mocks[id] ?? load(id), module);
+  const { vscode, ...overrides } = mocks;
+  if (vscode) overrides.vscode = {
+    ...vscode,
+    extensions: { all: [], ...vscode.extensions },
+    Uri: { joinPath: (root, ...parts) => path.join(root?.fsPath ?? __dirname, ...parts), ...vscode.Uri },
+    workspace: { getConfiguration: () => ({ get: (_key, fallback) => fallback }), ...vscode.workspace }
+  };
+  compileFunction(readFileSync(filename, 'utf8'), ['require', 'module'], { filename })(id => overrides[id] ?? load(id), module);
   return module.exports;
 }
 
@@ -27,8 +34,7 @@ async function workbench(local, window, { textDocuments = [], executed = [], ava
   const listeners = [];
   const registry = { active: repo, repositories: new Map([[repo.id, repo]]), onChange: listener => listeners.push(listener), connect: noop,
     write: (_repo, task) => task(local.actions) };
-  const commands = new Map(), contextKeys = new Map();
-  const tree = { selection: [], onDidChangeSelection: noop, onDidChangeVisibility: noop };
+  const commands = new Map();
   let history;
   const vscode = {
     env: { language: 'en', clipboard: window.clipboard }, InputBoxValidationSeverity: { Error: 3 }, ProgressLocation: { Notification: 15 },
@@ -36,18 +42,19 @@ async function workbench(local, window, { textDocuments = [], executed = [], ava
     workspace: { isTrusted: true, textDocuments, registerTextDocumentContentProvider: noop },
     Uri: { joinPath: (root, ...parts) => path.join(root.fsPath, ...parts) },
     commands: { getCommands: () => availableCommands,
-      executeCommand: (command, key, value) => { if (command === 'setContext') contextKeys.set(key, value); else executed.push(command); },
+      executeCommand: (command, ...args) => {
+        if (commands.has(command)) return commands.get(command)(...args);
+        if (command !== 'setContext') executed.push(command);
+      },
       registerCommand: (key, action) => commands.set(key, action) },
-    window: {
-      createTreeView: () => tree,
-      registerWebviewViewProvider: noop, withProgress: (_options, task) => task(), ...window
-    }
+    window: { registerWebviewViewProvider: noop, withProgress: (_options, task) => task(), ...window }
   };
   const { activate } = loadWithMocks(require.resolve('../src/extension'), {
     vscode, './model/repoModel': { RepoRegistry: function () { return registry; } },
-    './views/branchesProvider': { BranchesProvider: class { refresh() {} } }, './panel/graphController': { GraphController: class {
+    './panel/graphController': { GraphController: class {
       range = 'HEAD';
-      constructor(_context, _registry, _documents, ui) { this.ui = ui; history = this; }
+      visible = true;
+      constructor(_context, registry, _documents, ui) { this.ui = ui; this.branches = new BranchView(registry); history = this; }
       setRange(_repo, ref) { this.range = ref; }
       compare(_repo, left, right) { this.comparison = { left, right }; }
       async show() {}
@@ -59,7 +66,12 @@ async function workbench(local, window, { textDocuments = [], executed = [], ava
   });
   activate({ subscriptions: [] });
   const action = (id, arg) => commands.get(`git-branch.${id}`)(typeof arg === 'string' ? { repoId: repo.id, ref: arg } : arg);
-  return Object.assign(action, { repository: repo.repository, registry, history, tree, contextKeys, notify: () => listeners.forEach(listener => listener()) });
+  return Object.assign(action, { repository: repo.repository, registry, history, notify: () => listeners.forEach(listener => listener()) });
+}
+
+function branchContext(action, ref) {
+  const { revision, repoId } = action.history.branches.packet();
+  return { webviewId: 'git-branch.log', gbArea: 'branch', gbRepo: repoId, gbRef: ref, gbBranchRevision: revision };
 }
 
 function nameInput() {
@@ -116,24 +128,7 @@ test('conflict workflow uses a short notice, opens one native editor, and routes
   }
 });
 
-test('a Branches item opens on a second activation, not a single activation or a different ref', () => {
-  const activation = new BranchActivation();
-  const first = { repoId: 'repo1', ref: 'refs/heads/main' };
-  const other = { ...first, ref: 'refs/heads/topic' };
-  assert.equal(activation.activate(first, false, 0), false);
-  activation.selectionChanged(first);
-  assert.equal(activation.activate(first, false, 100), true);
-  assert.equal(activation.activate(first, false, 150), false);
-  assert.equal(activation.activate(first, false, 800), false);
-  assert.equal(activation.activate(other, false, 900), false);
-  activation.selectionChanged(first);
-  assert.equal(activation.activate(other, false, 1000), false);
-  assert.equal(activation.activate({ ...other, repoId: 'repo2' }, false, 1100), false);
-  activation.reset();
-  assert.equal(activation.activate(first, true, 1200), true);
-});
-
-test('Branches shortcuts copy the selected reference name and only rename a local branch', async t => {
+test('Branches shortcuts route through the Webview context and reject stale or disallowed targets', async t => {
   const f = await fixture(t);
   const local = await f.repo('branch-shortcuts');
   const head = await local.commit('base', { 'base.txt': 'base\n' });
@@ -147,17 +142,24 @@ test('Branches shortcuts copy the selected reference name and only rename a loca
     showErrorMessage: text => errors.push(text), showWarningMessage: text => errors.push(text), showInformationMessage() {}
   });
   const { active } = action.registry;
+  action.registry.showTags = true;
   active.snapshot = await local.reads.snapshot(local.dirs, true);
-  const select = ref => { action.tree.selection = [{ repoId: active.id, ref }]; };
-  for (const ref of ['refs/heads/topic/local', 'refs/remotes/origin/topic/local', 'refs/tags/blob-tag', 'HEAD', undefined]) {
-    select(ref);
-    await action('copyBranchName');
-    if (!ref?.startsWith('refs/heads/')) await action('renameBranch');
-  }
+  const context = ref => branchContext(action, ref);
+  const topic = context('refs/heads/topic/local');
+  await action('copyBranchName', topic);
+  await action('copyBranchName', context('refs/remotes/origin/topic/local'));
+  await action('copyBranchName', context('refs/tags/blob-tag'));
+  await action('renameBranch', context('refs/remotes/origin/topic/local'));
+  await action('deleteBranch', { ...context('refs/heads/main'), gbBranchKind: 'local' });
+  await action('openHistory', context('refs/tags/blob-tag'));
+  active.snapshot = { ...active.snapshot };
+  await action('copyBranchName', topic);
   assert.deepEqual(copied, ['topic/local', 'origin/topic/local', 'blob-tag']);
   assert.deepEqual(inputs, []);
-  select('refs/heads/topic/local');
-  const rename = action('renameBranch');
+  assert.equal(errors.length, 4);
+  assert.ok(errors.every(error => error.includes(message('history.staleAction'))));
+  errors.length = 0;
+  const rename = action('renameBranch', context('refs/heads/topic/local'));
   await waitFor(() => inputs[0]?.visible, 'open branch rename input');
   assert.equal(inputs[0].value, 'topic/local');
   inputs[0].type('topic/renamed');
@@ -186,7 +188,7 @@ test('history follows the checked-out branch by default and preserves manually c
     tips.push(options.tips);
     return { commits: [], hasMore: false, scanned: 0 };
   }, worktreeFiles: async () => [] };
-  const repo = { id: 'repo', name: 'repo', root: {}, reads };
+  const repo = { id: 'repo', name: 'repo', root: { fsPath: __dirname }, reads };
   const registry = { active: repo, repositories: new Map([[repo.id, repo]]), onChange: () => ({ dispose() {} }) };
   const controller = new GraphController({}, registry, {}, {});
   t.after(() => controller.dispose());
@@ -433,24 +435,19 @@ test('Branches switches repositories from the inline action only when multiple r
   const f = await fixture(t);
   const local = await f.repo('local');
   const action = await workbench(local, { showQuickPick: items => items.find(item => item.id === 'other') });
-  const { registry, tree, contextKeys } = action;
-  const key = 'git-branch.hasMultipleRepositories';
-  assert.equal(contextKeys.get(key), false);
-  assert.equal(tree.description, undefined);
+  const { registry, history } = action;
+  assert.equal(history.branches.packet().hasChoices, false);
   const other = { id: 'other', name: 'other' };
   registry.repositories.set(other.id, other);
   registry.choices = () => [...registry.repositories.values()];
-  registry.select = async id => { registry.active = registry.repositories.get(id); action.notify(); };
-  action.notify();
-  assert.equal(contextKeys.get(key), true);
-  assert.equal(tree.description, 'local');
-  await action('selectRepository');
+  registry.select = async id => { registry.active = registry.repositories.get(id); };
+  assert.equal(history.branches.packet().hasChoices, true);
+  assert.equal(history.branches.packet().repository, 'local');
+  await history.onBranchToolbar('selectRepository');
   assert.equal(registry.active, other);
-  assert.equal(tree.description, 'other');
+  assert.equal(history.branches.packet().repository, 'other');
   registry.repositories.delete(local.url);
-  action.notify();
-  assert.equal(contextKeys.get(key), false);
-  assert.equal(tree.description, undefined);
+  assert.equal(history.branches.packet().hasChoices, false);
 });
 
 test('remote checkout reports same-name conflicts without prompting and directly uses the derived local name', async t => {
@@ -465,7 +462,7 @@ test('remote checkout reports same-name conflicts without prompting and directly
     showInformationMessage: () => {}
   });
   await action('checkoutRemote', 'refs/remotes/origin/main');
-  assert.deepEqual(warnings, [['Git Branch: Local branch main already exists.']]);
+  assert.deepEqual(warnings, [['VS Code Git: Local branch main already exists.']]);
   assert.equal((await local.reads.head()).ref, 'refs/heads/main');
   await action('checkoutRemote', 'refs/remotes/origin/feature/remote');
   assert.equal(warnings.length, 1);
@@ -554,19 +551,13 @@ test('Branches Del ignores other rows and deletes only the selected eligible loc
     showErrorMessage: value => assert.fail(value),
     showInformationMessage() {}
   });
-  const select = (contextValue, ref) => { action.tree.selection = [{ repoId: local.url, contextValue, ref }]; };
   await action('deleteBranch');
-  for (const [contextValue, ref] of [['gb-current', 'refs/heads/main'], ['gb-head', 'HEAD'], ['gb-tag', 'refs/tags/v1'], [undefined, undefined]]) {
-    select(contextValue, ref);
-    await action('deleteBranch');
-  }
   assert.equal(prompts, 0);
-  select('gb-local', ref);
-  await action('deleteBranch');
+  await action('deleteBranch', branchContext(action, ref));
   assert.equal(prompts, 1);
   assert.equal(await local.reads.resolveCommit(ref), head);
   approve = true;
-  await action('deleteBranch');
+  await action('deleteBranch', branchContext(action, ref));
   assert.equal(prompts, 2);
   assert.equal(await local.reads.resolveCommit(ref), undefined);
   assert.deepEqual(await local.reads.head(), { ref: 'refs/heads/main', oid: head });
@@ -601,8 +592,7 @@ test('remote Delete confirms the exact server branch; cancel does not touch eith
   assert.equal(await remote.reads.resolveCommit(source), initial);
   assert.deepEqual(notifications, []);
   approve = true;
-  action.tree.selection = [{ repoId: local.url, ref: tracking, contextValue: 'gb-remote' }];
-  await action('deleteBranch');
+  await action('deleteBranch', branchContext(action, tracking));
   assert.equal(prompts, 2);
   assert.equal(await remote.reads.resolveCommit(source), undefined);
   assert.equal(await local.reads.resolveCommit(source), initial);
@@ -646,10 +636,7 @@ test('server deletion warns on missing upstream and only offers safely merged lo
   const snapshot = await local.reads.snapshot(local.dirs, false);
   const item = snapshot.byRef.get('refs/heads/merged');
   assert.equal(item.upstreamGone, true);
-  const { BranchesProvider } = loadWithMocks(require.resolve('../src/views/branchesProvider'), {
-    vscode: { TreeItemCollapsibleState: {}, EventEmitter: class {} }
-  });
-  const node = new BranchesProvider().branch({ snapshot }, item);
+  const node = new BranchView({ active: { snapshot } }).packet().sections[0].rows.find(row => row.ref === item.ref);
   assert.equal(node.description, '⚠');
   assert.equal(node.icon, 'git-branch');
   assert.equal(node.tooltip, `merged\n${message('branch.upstreamLabel', { name: 'origin/topic' })}\n${message('branch.upstreamGone')}`);
@@ -699,7 +686,7 @@ test('normal local checkout, cached Merge and Update do not request confirmation
   assert.deepEqual(warnings, []);
 });
 
-test('merge conflict dialog opens Source Control or aborts only on explicit choice', async t => {
+test('merge conflict notice can be dismissed or opens Source Control without aborting', async t => {
   const f = await fixture(t);
   const local = await f.repo('local');
   await local.commit('base', { 'both.txt': 'base\n' });
@@ -708,25 +695,24 @@ test('merge conflict dialog opens Source Control or aborts only on explicit choi
   await local.git('switch', 'main');
   const original = await local.commit('ours', { 'both.txt': 'ours\n' });
   const executed = [];
-  let choice = 'Resolve Conflicts';
+  let choice;
   const action = await workbench(local, {
-    showWarningMessage: (title, options, ...buttons) => {
-      assert.equal(title, 'The merge has conflicts.');
-      assert.equal(options.modal, true);
-      assert.deepEqual(buttons, ['Resolve Conflicts', 'Abort Merge']);
+    showWarningMessage: (title, ...buttons) => {
+      assert.equal(title, message('action.conflictNotice'));
+      assert.deepEqual(buttons, [message('action.mergeResolve')]);
       return choice;
     }, showErrorMessage: value => assert.fail(value), showInformationMessage: () => {}
   }, { executed });
   const merge = () => action('mergeIntoCurrent', 'refs/heads/topic');
   await merge();
-  assert.deepEqual(executed, ['workbench.view.scm']);
+  assert.deepEqual(executed, []);
   assert.equal((await local.reads.workingState(local.dirs.gitDir)).operation, 'MERGE_HEAD');
   await local.git('merge', '--abort');
-  choice = 'Abort Merge';
+  choice = message('action.mergeResolve');
   await merge();
+  assert.deepEqual(executed, ['workbench.view.scm']);
   assert.equal(await local.head(), original);
-  assert.equal(await local.read('both.txt'), 'ours\n');
-  assert.equal((await local.reads.workingState(local.dirs.gitDir)).operation, undefined);
+  assert.equal((await local.reads.workingState(local.dirs.gitDir)).operation, 'MERGE_HEAD');
 });
 
 test('Undo confirms once and fills only an empty SCM draft; selecting a Reset mode is the only confirmation', async t => {
@@ -747,7 +733,7 @@ test('Undo confirms once and fills only an empty SCM draft; selecting a Reset mo
   };
   const action = await workbench(local, window);
   await action('undo', { rows: [{ oid: root }] });
-  assert.deepEqual(errors, [`Git Branch: ${message('git.historyUndoHead')}`]);
+  assert.deepEqual(errors, [`VS Code Git: ${message('git.historyUndoHead')}`]);
   assert.equal(prompts, 0);
   const context = { rows: [{ oid: tip }] };
   await action('undo', context);
@@ -789,7 +775,8 @@ test('native history menus are scoped to both supported webview keys, with no co
   assert.equal(contributes.commands.find(row => row.command === 'git-branch.showDiff').enablement, 'gbCanShowDiff');
   assert.deepEqual(keys('worktree'), ['commitWorktree', 'rollbackWorktree', 'stashWorktree']);
   const scopes = [...keys('commit'), ...keys('file'), ...keys('worktree')];
-  assert.equal(menu.length, scopes.length);
+  const historyMenu = menu.filter(item => !item.when.includes('gbArea == branch'));
+  assert.equal(historyMenu.length, scopes.length);
   for (const key of scopes) assert.ok(contributes.menus.commandPalette.some(row => row.command === `git-branch.${key}` && row.when === 'false'));
 });
 
@@ -899,26 +886,17 @@ test('branch comparison shortcuts use the checked-out branch and the selected br
   await local.git('switch', '--detach');
   await action('compareWithCurrent', 'refs/heads/topic');
   assert.deepEqual(notices, ['action.compareMissingUpstream', 'action.compareNoUpstream', 'action.compareNoOtherCurrent']
-    .map(key => `Git Branch: ${message(key)}`));
+    .map(key => `VS Code Git: ${message(key)}`));
 });
 
-test('Branches keeps the native tree and exposes the expected menu for each branch type, in order', () => {
+test('the Git panel contributes a single Webview with the expected native branch menus', () => {
   const { contributes } = require('../package.json');
-  const branches = contributes.views.scm.find(view => view.id === 'git-branch.branches');
-  assert.ok(branches);
-  assert.equal(branches.type ?? 'tree', 'tree');
-  const titleMenu = contributes.menus['view/title'];
-  assert.deepEqual(titleMenu.filter(item => item.group.startsWith('navigation@')), [
-    { command: 'git-branch.selectRepository', when: 'view == git-branch.branches && git-branch.hasMultipleRepositories', group: 'navigation@1' },
-    { command: 'git-branch.refresh', when: 'view == git-branch.branches', group: 'navigation@2' },
-    { command: 'git-branch.fetchAll', when: 'view == git-branch.branches', group: 'navigation@3' }
-  ]);
-  assert.equal(titleMenu.filter(item => item.command === 'git-branch.selectRepository').length, 1);
+  assert.deepEqual(contributes.views['git-branch-history'], [{ id: 'git-branch.log', name: '%view.gitPanel%', type: 'webview' }]);
+  assert.equal(contributes.menus['view/item/context'], undefined);
   assert.ok(!contributes.commands.some(item => ['git-branch.find', 'git-branch.create'].includes(item.command)));
-  const menu = contributes.menus['view/item/context'];
+  const menu = contributes.menus['webview/context'].filter(item => item.when.includes('gbArea == branch'));
   const menuFor = kind => menu.filter(item => {
-    assert.ok(item.when.startsWith('view == git-branch.branches && '));
-    const [, exactly, alternatives] = /viewItem (?:== gb-([a-z]+)|=~ \/\^gb-\(([a-z|]+)\)\$\/)$/u.exec(item.when);
+    const [, exactly, alternatives] = /gbBranchKind (?:== ([a-z]+)|=~ \/\^\(([a-z|]+)\)\$\/)$/u.exec(item.when);
     return exactly === kind || alternatives?.split('|').includes(kind);
   }).sort((a, b) => a.group.localeCompare(b.group)).map(item => item.command.slice('git-branch.'.length));
   assert.deepEqual(menuFor('current'), ['openHistory', 'createFrom', 'compareWithUpstream', 'compareWith', 'newWorktree', 'pull', 'push', 'copyBranchName', 'renameBranch']);
@@ -927,7 +905,8 @@ test('Branches keeps the native tree and exposes the expected menu for each bran
   assert.deepEqual(menuFor('remote'), ['openHistory', 'checkoutRemote', 'createFrom', 'compareWithCurrent', 'compareWith',
     'mergeIntoCurrent', 'rebaseCurrent', 'newWorktree', 'pullMerge', 'pullRebase', 'copyBranchName', 'deleteBranch']);
   assert.deepEqual(menuFor('head'), ['openHistory']);
-  assert.deepEqual(menuFor('tag'), ['openHistory']);
+  assert.deepEqual(menuFor('tag'), ['openHistory', 'copyBranchName']);
+  assert.deepEqual(menuFor('tagobject'), ['copyBranchName']);
   assert.deepEqual(menuFor('section'), []);
   const catalog = require('../package.nls.json');
   const label = command => catalog[contributes.commands.find(item => item.command === `git-branch.${command}`).title.slice(1, -1)];
@@ -991,17 +970,20 @@ test('current branch history shows a shared Uncommitted Changes row before HEAD 
     await waitFor(() => controller.pageLoaded, range);
     assert.equal(Boolean(controller.rows[0]?.worktree), range === 'refs/heads/main' || range === 'HEAD');
   }
-  await send('setFilter', { text: 'newest' });
+  await send('setFilter', { filter: { message: 'newest' } });
   await waitFor(() => controller.pageLoaded, 'filter omits the virtual row');
   assert.deepEqual(controller.rows.map(row => row.oid), [oid]);
-  await send('setFilter', { text: 'Uncommitted' });
+  await send('setFilter', { filter: { message: 'Uncommitted' } });
   await waitFor(() => controller.pageLoaded, 'filter matches the virtual row');
   assert.deepEqual(controller.rows.map(row => row.oid), [virtual]);
   assert.deepEqual(controller.rows[0].graph.edges.map(edge => edge.oid), [oid], 'missing HEAD is a boundary, not a synthetic link');
+  await send('setFilter', { filter: { message: 'Uncommitted', author: 'Git Branch Test' } });
+  await waitFor(() => controller.pageLoaded, 'author filter excludes the virtual row');
+  assert.deepEqual(controller.rows, []);
   await local.git('checkout', '--detach', oid);
   repo.snapshot = await local.reads.snapshot(local.dirs, true);
   controller.repoChanged();
-  await send('setFilter', { text: '' });
+  await send('setFilter', { filter: null });
   await waitFor(() => controller.pageLoaded, 'detached HEAD history');
   assert.equal(controller.rows[0].oid, oid);
 });
@@ -1220,6 +1202,47 @@ test('working tree comparison refreshes files and virtual rows without moving th
   assert.equal(controller.comparison.right.oid, base);
 });
 
+test('F4 in a history Diff maps either snapshot cursor to the renamed worktree file', async t => {
+  const local = await (await fixture(t)).repo('diff-source');
+  await local.write('current.txt', 'insert\nfirst\neditable\nlast');
+  const workingText = 'unsaved banner\ninsert\nfirst\neditable\nlast';
+  const uri = (scheme, path) => ({ scheme, toString: () => `${scheme}:${path}` });
+  class TabInputTextDiff {
+    constructor(original, modified) { Object.assign(this, { original, modified }); }
+  }
+  const activeTabGroup = {};
+  const opened = [];
+  const vscode = {
+    TabInputTextDiff,
+    Position: class { constructor(line, character) { Object.assign(this, { line, character }); } },
+    Range: class { constructor(start, end) { Object.assign(this, { start, end }); } },
+    Uri: { from: ({ scheme, path }) => uri(scheme, path), joinPath: (root, ...parts) => uri('file', path.join(root.fsPath, ...parts)) },
+    window: { tabGroups: { activeTabGroup, onDidChangeTabs: () => ({ dispose() {} }) }, showTextDocument: (doc, options) => opened.push([doc.uri.toString(), options.selection?.start]) },
+    workspace: { isTrusted: true, openTextDocument: source => ({ uri: source, getText: () => workingText, validatePosition: position => position }) },
+    commands: { executeCommand: (_, left, right) => { activeTabGroup.activeTab = { input: new TabInputTextDiff(left, right) }; } }
+  };
+  const { HistoryDocuments } = loadWithMocks(require.resolve('../src/panel/historyDocuments'), { vscode });
+  const documents = new HistoryDocuments();
+  t.after(() => documents.dispose());
+  const repo = { root: { fsPath: local.dir }, reads: { blob: side => side.path === 'old.txt' ? 'first\nremoved\neditable\nlast' : 'insert\nfirst\neditable\nlast' } };
+  const side = path => ({ path, mode: '100644', pathKey: Buffer.from(path).toString('base64') });
+  await documents.open(repo, { path: 'current.txt', caption: 'rename', old: side('old.txt'), new: side('current.txt') }, null, () => true);
+  const { original, modified } = activeTabGroup.activeTab.input;
+  const focus = (uri, line, character) => { vscode.window.activeTextEditor = { document: { uri }, selection: { active: { line, character } } }; };
+  focus(original, 2, 3);
+  await documents.editDiffSource(candidate => candidate === repo);
+  focus(modified, 1, 2);
+  await documents.editDiffSource(candidate => candidate === repo);
+  const file = `file:${path.join(local.dir, 'current.txt')}`;
+  assert.deepEqual(opened, [[file, new vscode.Position(3, 3)], [file, new vscode.Position(2, 2)]]);
+  await assert.rejects(documents.editDiffSource(() => false), { message: message('history.staleAction') });
+  await documents.open(repo, { path: 'missing.txt', caption: 'history', old: side('old.txt'), new: side('missing.txt') }, null, () => true);
+  await assert.rejects(documents.editDiffSource(() => true), { message: message('git.worktreePathUnavailable') });
+  activeTabGroup.activeTab = { input: new TabInputTextDiff(uri('file', 'a'), uri('file', 'b')) };
+  await documents.editDiffSource(() => true);
+  assert.equal(opened.length, 2);
+});
+
 test('history Diff retains open snapshots and displays submodule OIDs without reading blobs', async () => {
   const groups = [{ tabs: [] }];
   let onTabs;
@@ -1245,57 +1268,38 @@ test('history Diff retains open snapshots and displays submodule OIDs without re
   documents.dispose();
 });
 
-test('the toolbar picks either comparison endpoint and cancels drafts on dismissal or repository change', async t => {
+test('the toolbar updates either active comparison endpoint and cancels pending picks on repository change', async t => {
   const f = await fixture(t);
   const local = await f.repo('comparison-picker');
   const oid = await local.commit('first');
   await local.git('branch', 'topic');
   await local.git('branch', 'other');
-  await local.git('tag', 'version');
   const { GraphController } = loadWithMocks(require.resolve('../src/panel/graphController'), { vscode: {} });
   const main = 'refs/heads/main', topic = 'refs/heads/topic', other = 'refs/heads/other';
   const repo = { id: local.url, root: { fsPath: local.dir }, name: 'local', actions: local.actions,
     snapshot: await local.reads.snapshot(local.dirs, true), reads: local.reads, commitCache: new Map(), filesCache: new Map() };
   const second = { ...repo, id: 'second', commitCache: new Map(), filesCache: new Map() };
-  const registry = { active: repo, showTags: true, repositories: new Map([[repo.id, repo], [second.id, second]]),
+  const registry = { active: repo, repositories: new Map([[repo.id, repo], [second.id, second]]),
     onChange: () => ({ dispose() {} }) };
-  const messages = [];
   let picker;
   const controller = new GraphController({}, registry, {}, {
     pickComparisonRef: (repository, side, options) => new Promise(resolve => { picker = { ...options, repository, side, resolve }; })
   });
   t.after(() => controller.dispose());
-  controller.view = { visible: true, webview: { postMessage: packet => messages.push(packet) } };
+  controller.view = { visible: true, webview: { postMessage: () => true } };
   controller.ready = true;
   const send = type => controller.onMessage({ type, generation: controller.generation, repoId: controller.repo.id });
   const switchTo = next => { registry.active = next; controller.repoChanged(); };
 
-  for (const [range, base, draft] of [['all', main, 'main'], ['refs/tags/version', main, 'main'], [topic, topic, 'topic']]) {
-    controller.setRange(repo, range);
-    const generation = controller.generation;
-    const pending = send('startComparison');
-    assert.equal(messages.at(-1).type, 'meta');
-    assert.equal(messages.at(-1).payload.compareDraft, draft);
-    assert.equal(picker.exclude, base);
-    assert.equal(picker.side, 'right');
-    assert.equal(picker.repository, repo);
-    assert.equal(controller.meta().compare, undefined);
-    picker.resolve(undefined);
-    await pending;
-    assert.equal(controller.meta().compareDraft, undefined);
-    assert.equal(controller.generation, generation);
-    assert.equal(controller.range, range);
-  }
-
-  let choosing = send('startComparison');
-  picker.resolve(main);
-  await choosing;
-  assert.deepEqual([controller.comparison.left.ref, controller.comparison.right.ref], [topic, main]);
-  assert.equal(controller.meta().compareDraft, undefined);
+  const endpoints = await Promise.all([topic, main].map(ref => local.actions.named(ref)));
+  controller.setRange(repo, topic);
+  controller.compare(repo, ...endpoints);
   assert.equal(controller.meta().pickingEndpoint, false);
 
   const pinnedRight = controller.comparison.right;
-  choosing = send('chooseRange');
+  let choosing = send('chooseRange');
+  assert.equal(controller.meta().pickingEndpoint, true);
+  assert.equal(picker.repository, repo);
   assert.equal(picker.side, 'left');
   assert.equal(picker.current, topic);
   assert.equal(picker.exclude, main);
@@ -1341,9 +1345,7 @@ test('the toolbar picks either comparison endpoint and cancels drafts on dismiss
 
   await send('exitComparison');
   assert.equal(controller.range, topic, 'exiting restores the pre-comparison history range');
-  choosing = send('startComparison');
-  picker.resolve(main);
-  await choosing;
+  controller.compare(repo, ...endpoints);
   choosing = send('chooseRange');
   const pending = picker;
   switchTo(second);
@@ -1367,17 +1369,15 @@ test('comparison loads independent 1000-commit pages and stops reading an exhaus
     calls.push([compareSide, limit, skip, scan, filter]);
     const isLeft = compareSide === 'left';
     const total = isLeft ? 2001 : 1001;
-    // Filtering consumes twice as many raw rows as it returns on the right side.
-    const step = filter && !isLeft ? 2 : 1;
-    const start = scan / step;
+    const start = scan;
     const count = Math.min(limit, total - start);
     const commits = Array.from({ length: count }, (_, index) => ({
       oid: oid((isLeft ? 1 : 3001) + start + index), parents: [], side: compareSide
     }));
-    return { commits, hasMore: start + count < total, scanned: scan + count * step };
+    return { commits, hasMore: start + count < total, scanned: scan + count };
   }, comparisonTopology: async () => undefined };
   const allRefs = [left, right];
-  const repo = { id: 'repo', root: {}, reads, snapshot: { head: left, shallow: '', allRefs,
+  const repo = { id: 'repo', root: { fsPath: __dirname }, reads, snapshot: { head: left, shallow: '', allRefs,
     byRef: new Map(allRefs.map(ref => [ref.ref, ref])) } };
   const controller = new GraphController({}, { active: repo, repositories: new Map([[repo.id, repo]]),
     onChange: () => ({ dispose() {} }) }, {}, {});
@@ -1396,15 +1396,8 @@ test('comparison loads independent 1000-commit pages and stops reading an exhaus
   await controller.loadPage();
   assert.equal(controller.pageState().hasMore, false);
   assert.equal(new Set(controller.rows.map(row => row.oid)).size, 3002);
-  assert.deepEqual(calls, [['left', 1000, 0, 0, ''], ['right', 1000, 0, 0, ''],
-    ['left', 1000, 1000, 1000, ''], ['right', 1000, 1000, 1000, ''], ['left', 1000, 2000, 2000, '']]);
-
-  calls.length = 0;
-  controller.setFilter('match');
-  await waitFor(() => !controller.pageState().loading, 'restart both cursors after filtering');
-  await controller.loadPage();
-  assert.deepEqual(calls, [['left', 1000, 0, 0, 'match'], ['right', 1000, 0, 0, 'match'],
-    ['left', 1000, 1000, 1000, 'match'], ['right', 1000, 2000, 2000, 'match']]);
+  assert.deepEqual(calls, [['left', 1000, 0, 0, undefined], ['right', 1000, 0, 0, undefined],
+    ['left', 1000, 1000, 1000, undefined], ['right', 1000, 1000, 1000, undefined], ['left', 1000, 2000, 2000, undefined]]);
 });
 
 test('comparison groups fold independently without reloading history or changing File Diff', async t => {
@@ -1429,8 +1422,11 @@ test('comparison groups fold independently without reloading history or changing
     await waitFor(() => !controller.pageState().loading && controller.rows.length === oids.length, 'load comparison commits');
     assert.deepEqual(new Set(controller.rows.map(row => row.oid)), new Set(oids));
   };
+  await send('setFilter', { filter: { message: 'target' } });
+  await waitRows([right]);
   controller.compare(repo, ...branches);
   await waitRows([left, right]);
+  assert.equal(controller.pageState().filter, null);
   await waitFor(() => controller.comparePacket?.files && controller.selectionPacket?.detail, 'load comparison and commit selection');
   assert.deepEqual(controller.displayRows().map(row => row.oid), [left, right]);
   assert.equal(controller.selection.focus, left);
@@ -1462,11 +1458,10 @@ test('comparison groups fold independently without reloading history or changing
   assert.ok(controller.snapshotFiles.has(file.id));
   assert.deepEqual([...controller.fileSelection.snapshot], [file.id]);
 
-  await send('setFilter', { text: 'base' });
-  await waitRows([left]);
-  assert.deepEqual(controller.displayRows(), []);
-  await send('setFilter', { text: '' });
-  await waitRows([left, right]);
+  await send('setFilter', { filter: { message: 'base' } });
+  await send('setFilter', { filter: null });
+  assert.equal(controller.generation, generation);
+  assert.equal(controller.rows, rows);
   assert.deepEqual(controller.displayRows().map(row => row.oid), [right]);
   assert.equal(controller.comparePacket, packet);
 
@@ -1485,6 +1480,8 @@ test('comparison groups fold independently without reloading history or changing
   assert.deepEqual(controller.comparePacket.files, []);
   await send('exitComparison');
   assert.equal(controller.meta().compare, undefined);
+  assert.equal(controller.pageState().filter.message, 'target');
+  await waitRows([right]);
 });
 
 test('single merge issues distinct parent Diff tokens; multi-select omits parent groups', async t => {
@@ -1638,7 +1635,7 @@ test('file selection accepts more than the patch limit without allowing a large 
   const vscode = { workspace: { isTrusted: true } };
   const { GraphController } = loadWithMocks(require.resolve('../src/panel/graphController'), { vscode });
   const repo = { id: 'repo', name: 'local', root: { fsPath: 'repo' },
-    snapshot: { byRef: new Map(), head: { oid: 'a'.repeat(40), ref: 'refs/heads/main' } } };
+    snapshot: { byRef: new Map(), allRefs: [], head: { oid: 'a'.repeat(40), ref: 'refs/heads/main' } } };
   const registry = { active: repo, repositories: new Map([[repo.id, repo]]), onChange: () => ({ dispose() {} }) };
   const controller = new GraphController({}, registry, {}, {
     applyHistoryFiles: () => assert.fail('Oversized selection must not apply')
@@ -1660,49 +1657,6 @@ test('file selection accepts more than the patch limit without allowing a large 
   { message: message('git.historyPatchFileLimit', { count: 200 }) });
   await select([]);
   assert.equal(controller.fileSelection.commit.size, 0);
-});
-
-test('history columns default to Author and Date while keeping Hash available and preserving saved choices', async t => {
-  const packets = [];
-  const values = new Map();
-  const workspaceState = { get: key => values.get(key), update: (key, value) => values.set(key, value) };
-  let pick = () => undefined;
-  const vscode = { window: { showQuickPick: (items, options) => {
-    assert.equal(options.canPickMany, true);
-    const labels = ['history.author', 'history.columnHash', 'history.columnDate'].map(key => message(key));
-    assert.deepEqual(items.map(item => item.label), labels);
-    return pick(items);
-  } } };
-  const { GraphController } = loadWithMocks(require.resolve('../src/panel/graphController'), { vscode });
-  const registry = { repositories: new Map(), onChange: () => ({ dispose() {} }) };
-  const start = () => {
-    const controller = new GraphController({ workspaceState }, registry, {}, {});
-    t.after(() => controller.dispose());
-    controller.ready = true;
-    controller.view = { visible: true, webview: { postMessage: packet => packets.push(packet) } };
-    return controller;
-  };
-  const controller = start();
-  const { generation } = controller;
-  const openPicker = () => controller.onMessage({ generation, type: 'chooseColumns' });
-  assert.deepEqual(controller.commitColumns, ['author', 'date']);
-  pick = items => {
-    assert.deepEqual(items.map(item => item.picked), [true, false, true]);
-    return [items[2], items[1], items[0]];
-  };
-  await openPicker();
-  assert.deepEqual(packets.at(-1), { generation, type: 'commitColumns', repoId: undefined, payload: ['author', 'hash', 'date'] });
-  assert.deepEqual(start().commitColumns, ['author', 'hash', 'date']);
-  pick = items => {
-    assert.ok(items.every(item => item.picked));
-    return undefined;
-  };
-  await openPicker();
-  assert.equal(packets.length, 1);
-  pick = () => [];
-  await openPicker();
-  assert.deepEqual(start().commitColumns, []);
-  assert.equal(controller.generation, generation);
 });
 
 test('history context targets the clicked commit or its selection and rejects stale and single-only group commands', async t => {
@@ -1743,7 +1697,7 @@ test('history context targets the clicked commit or its selection and rejects st
   assert.equal(calls[0].h, head);
 });
 
-test('history HTML embeds Codicons from installed VS Code assets without allowing font requests', () => {
+test('history HTML embeds Codicons and restricts file-icon fonts to the Webview source', () => {
   const appRoot = path.resolve('mock-app');
   const modern = 'out/media/codicon.ttf';
   const legacy = 'out/vs/base/browser/ui/codicons/codicon/codicon.ttf';
@@ -1765,10 +1719,16 @@ test('history HTML embeds Codicons from installed VS Code assets without allowin
     controller.dispose();
     assert.deepEqual(reads, candidate === modern ? [modern] : candidate === legacy ? [modern, legacy] : [modern, legacy, builtInCss]);
     assert.equal(html.match(/data-codicon-font="([^"]+)"/)?.[1], candidate ? font.toString('base64') : undefined);
-    assert.match(html, /default-src 'none'/);
-    assert.doesNotMatch(html, /font-src/);
-    assert.match(html, /class="refresh-label">[^<]+</);
-    assert.match(html, /id="filter-text"[\s\S]*id="refresh"[\s\S]*id="swap"[\s\S]*id="exit-compare"[\s\S]*id="commit-columns"/);
+    const csp = html.match(/http-equiv="Content-Security-Policy" content="([^"]+)"/)?.[1];
+    assert.ok(csp);
+    assert.match(csp, /^default-src 'none';/);
+    assert.match(csp, /(?:^|;\s*)font-src webview:;/);
+    assert.match(html, /id="range"[^>]*>[^\n]*\r?\n\s*<button id="swap"[^>]* hidden>[^\n]*\r?\n\s*<button id="target"/);
+    assert.doesNotMatch(html, /id="start-compare"/);
+    assert.match(html, /id="refresh"[\s\S]*id="exit-compare"[\s\S]*id="toggle-filters"[^>]*aria-expanded="false" aria-controls="commit-filters"[^>]*>[^\n]*\r?\n\s*<\/div>/);
+    assert.doesNotMatch(html, /id="show-files"|data-close-files/);
+    assert.match(html, /id="commit-filters"[^>]* hidden>[\s\S]*id="filter-message"[\s\S]*id="filter-author"[\s\S]*id="filter-date"[\s\S]*id="commits-scroll"/);
+    assert.doesNotMatch(html, /id="(?:commit-columns|filter-text)"/);
     assert.doesNotMatch(html, /id="log-title"/);
     assert.match(html, /id="files"[\s\S]*<footer id="snapshot-caption"[\s\S]*<section id="details" class="details"[\s\S]*<h2[^>]*><button id="detail-title"[^>]*aria-expanded="true" aria-controls="detail-content"/);
     assert.match(html, /id="detail-content" class="detail-content scroll" tabindex="0"/);
@@ -1776,45 +1736,40 @@ test('history HTML embeds Codicons from installed VS Code assets without allowin
   }
 });
 
-test('branch hovers contain only the name and optional upstream; the current branch uses the native star', t => {
-  const { BranchesProvider } = loadWithMocks(require.resolve('../src/views/branchesProvider'), { vscode: {
-    TreeItemCollapsibleState: { None: 0, Expanded: 2 }, TreeItem: class {},
-    ThemeIcon: class { constructor(id, color) { this.id = id; this.color = color; } },
-    ThemeColor: class { constructor(id) { this.id = id; } }, EventEmitter: class {}
-  } });
+test('branch hovers retain name, tracking and current-branch accessibility in the Webview packet', t => {
   const oid = 'a'.repeat(40);
   const main = { ref: 'refs/heads/main', name: 'main', kind: 'local', oid, upstream: { tracking: 'refs/remotes/origin/main' } };
   const topic = { ref: 'refs/heads/topic', name: 'topic', kind: 'local', oid,
     upstream: { tracking: 'refs/remotes/origin/topic' }, trackingCount: { ahead: 2, behind: 1 } };
   const remote = { ref: 'refs/remotes/origin/topic', name: 'origin/topic', kind: 'remote', oid };
   const tag = { ref: 'refs/tags/v1', name: 'v1', kind: 'tag', oid };
-  const repo = { id: 'test', snapshot: { head: main, allRefs: [main, topic, remote, tag] } };
-  const provider = new BranchesProvider({ showTags: true });
+  const blobTag = { ...tag, ref: 'refs/tags/blob', name: 'blob', oid: undefined };
+  const allRefs = [main, topic, remote, tag, blobTag];
+  const repo = { id: 'test', snapshot: { head: main, allRefs, byRef: new Map(allRefs.map(item => [item.ref, item])) } };
   t.after(() => configureLocale('en'));
   for (const language of ['en', 'zh-cn', 'zh-tw', 'ja']) {
     configureLocale(language);
     const upstream = message('branch.upstreamLabel', { name: 'origin/main' });
-    const nodes = [
-      [provider.roots(repo)[0], 'gb-head', ['main', upstream]],
-      [provider.branch(repo, main), 'gb-current', ['main', upstream]],
-      [provider.branch(repo, topic), 'gb-local', ['topic', message('branch.upstreamLabel', { name: 'origin/topic' })]],
-      [provider.branch(repo, remote), 'gb-remote', ['origin/topic']],
-      [provider.branch(repo, tag), 'gb-tag', ['v1']]
+    const { head, sections } = new BranchView({ active: repo, showTags: true }).packet();
+    const nodes = [head, ...sections.flatMap(section => section.rows)];
+    const expected = [
+      ['HEAD', 'head', ['main', upstream]],
+      [main.ref, 'current', ['main', upstream]],
+      [topic.ref, 'local', ['topic', message('branch.upstreamLabel', { name: 'origin/topic' })]],
+      [remote.ref, 'remote', ['origin/topic']],
+      [tag.ref, 'tag', ['v1']]
     ];
-    for (const [node, contextValue, details] of nodes) {
-      const treeItem = provider.getTreeItem(node);
-      const current = contextValue === 'gb-current';
-      assert.equal(treeItem.tooltip, details.join('\n'));
-      assert.equal(treeItem.accessibilityInformation.label, (current ? [...details, message('branch.current')] : details).join('\n'));
-      assert.equal(treeItem.iconPath?.id, current ? 'star-full' : contextValue === 'gb-tag' ? 'tag' : contextValue === 'gb-head' ? undefined : 'git-branch');
-      assert.equal(treeItem.iconPath?.color?.id, current ? 'charts.yellow' : undefined);
-      assert.equal(treeItem.contextValue, contextValue);
-      assert.equal(treeItem.description, contextValue === 'gb-local' ? '↑2 ↓1' : contextValue === 'gb-head' ? undefined : '');
-      assert.equal(treeItem.command.command, 'git-branch.activateRef');
+    for (const [ref, kind, details] of expected) {
+      const row = nodes.find(node => node.ref === ref);
+      assert.equal(row.kind, kind);
+      assert.equal(row.tooltip, details.join('\n'));
+      if (kind === 'current') assert.equal(row.accessibleLabel, [...details, message('branch.current')].join('\n'));
+      assert.equal(row.icon, kind === 'current' ? 'star-full' : kind === 'tag' ? 'tag' : kind === 'head' ? undefined : 'git-branch');
+      assert.equal(row.description, kind === 'local' ? '↑2 ↓1' : kind === 'head' ? undefined : '');
     }
-    const nonCommit = provider.getTreeItem(provider.branch(repo, { ...tag, oid: undefined }));
-    assert.equal(nonCommit.contextValue, 'gb-noncommit-tag');
-    assert.equal(nonCommit.tooltip, 'v1');
-    assert.equal(nonCommit.command, undefined);
+    const nonCommit = nodes.find(node => node.ref === blobTag.ref);
+    assert.equal(nonCommit.kind, 'tagobject');
+    assert.equal(nonCommit.tooltip, 'blob');
+    assert.equal(nonCommit.accessibleLabel, ['blob', message('branch.nonCommit')].join('\n'));
   }
 });

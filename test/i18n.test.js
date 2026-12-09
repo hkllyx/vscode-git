@@ -36,7 +36,11 @@ for (const { language, id, open, all, invalid, hidden, firstCommit } of cases) {
     const packet = JSON.parse(JSON.stringify(historyMessages()));
     const browserT = browser.gitBranchCreateTranslator(packet);
     assert.equal(browserT('history.allBranches'), all);
-    const emptyRepo = new GitActions();
+    for (const key of ['view.branches', 'branch.actions', 'command.fetchAll']) {
+      assert.ok(Object.hasOwn(packet, key));
+      assert.equal(browserT(key), localizer.t(key));
+    }
+    const emptyRepo = new GitActions(undefined, { gitDir: '.' });
     emptyRepo.reads.head = async () => ({});
     await assert.rejects(emptyRepo.named('HEAD'), { name: 'BranchError', message: firstCommit });
     assert.equal(browserT('history.baseLabel', { name: 'main' }), localizer.t('history.baseLabel', { name: 'main' }));
@@ -50,7 +54,7 @@ for (const { language, id, open, all, invalid, hidden, firstCommit } of cases) {
     const filePath = '<b>{oid} 修正 & test</b>';
     assert.ok(browserT('history.openDiffLabel', { status: 'M', path: filePath, commit: 'b16b00b5' }).includes(filePath));
     assert.match(localizer.t('action.checkoutCreated', { name: branch, repo: 'test' }), /feature\/\{oid\}-修正/);
-    await assert.rejects(new GitActions().validateName('-bad'), { name: 'BranchError', message: invalid });
+    await assert.rejects(emptyRepo.validateName('-bad'), { name: 'BranchError', message: invalid });
     const error = new GitError('push', { code: 1, err: Buffer.from('Authentication failed for https://user:secret@example.invalid/repo'), out: Buffer.alloc(0) });
     assert.equal(error.auth, true);
     assert.equal(errorText(error), `Authentication failed for ${hidden}`);

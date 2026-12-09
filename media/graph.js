@@ -11,7 +11,7 @@
     try {
       // A binary FontFace needs no URL request from the Webview's restricted origin.
       const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
-      const font = new FontFace('Git Branch Codicon', bytes);
+      const font = new FontFace('VS Code Git Codicon', bytes);
       void font.load().then(loaded => {
         document.fonts.add(loaded);
         html.classList.add('has-codicons');
@@ -27,8 +27,13 @@
   const detailBody = $('detail-content');
   const panes = $('panes');
   const splitter = $('splitter');
-  const paneControls = [...document.querySelectorAll('.compact-nav button')];
-  const fileTabs = [$('commit-tab'), $('snapshot-tab')];
+  const paneControls = [...$('compact-nav').querySelectorAll('[data-pane]')];
+  const diffTab = $('snapshot-tab');
+  const changesTab = $('commit-tab');
+  const fileTabs = [diffTab, changesTab];
+  const fileCount = $('file-count');
+  const fileLayout = $('file-layout');
+  const activeFileTab = snapshot => snapshot ? diffTab : changesTab;
   const ROW = 28; // Must match --row-height in graph.css.
   const LANE = 12;
   const DRAW_LANES = 14;
@@ -43,7 +48,7 @@
   };
   const state = { generation: 0, rows: [], entries: [], rowsByOid: new Map(), known: new Set(), meta: {}, badges: new Map(), page: {}, selection: {},
     selectedCommits: new Set(), filesById: new Map(),
-    directories: new Map(), parentViews: new Map(), fileMenus: new Map(), filesLayout: 'list', commitColumns: [],
+    directories: new Map(), parentViews: new Map(), fileMenus: new Map(), filesLayout: 'tree',
     selectedFiles: { commit: new Set(), snapshot: new Set() }, anchors: {}, snapshot: false, limit: FILE_BATCH, pageIntent: false };
 
   function el(tag, cls, text, title) {
@@ -67,11 +72,17 @@
   const send = (type, data) => {
     if (state.generation) vscode.postMessage({ type, generation: state.generation, repoId: state.repoId, ...data });
   };
-  function codicon(name, className) {
+  function codicon(name, className = '') {
     const icon = el('span', `codicon codicon-${name} ${className}`);
     icon.setAttribute('aria-hidden', 'true');
     return icon;
   }
+
+  const renderBranches = globalThis.gitBranchCreateBranches({ el, button, codicon, t, send,
+    toolbar: $('branch-toolbar'), list: $('branch-list') });
+  const fileIcons = globalThis.gitBranchCreateFileIcons({ el, codicon, onChange: () => {
+    if (state.generation) renderFiles();
+  } });
 
   function svgNode(tag, attrs) {
     const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -158,7 +169,7 @@
     line.classList.toggle('merge-row', row.parents.length > 1);
     line.dataset.oid = row.oid;
     line.setAttribute('role', 'presentation');
-    const summary = button('commit-subject', '', event => {
+    const summary = button('commit-subject commit-grid', '', event => {
       const additive = event.ctrlKey || event.metaKey;
       const mode = event.shiftKey ? (additive ? 'extend' : 'range') : additive ? 'toggle' : 'replace';
       if (state.meta.compare) showFileTab(false);
@@ -181,8 +192,7 @@
       message.append(badge);
     }
     summary.append(graph(row, laneLimit), message);
-    const values = { author, hash, date: time.label };
-    if (!row.worktree) for (const key of state.commitColumns) summary.append(el('span', `${key} ellipsis${key === 'author' ? '' : ' mono'}`, values[key]));
+    if (!row.worktree) summary.append(el('span', 'author ellipsis', author), el('span', 'date ellipsis mono', time.label));
     line.append(summary);
     rowContext(line, () => commitActionContext(row));
     return line;
@@ -197,13 +207,13 @@
     }
     const entries = [];
     for (const { side, collapsed, rows } of comparisonGroups(state.rows, state.meta.compare.collapsed)) {
-      const total = state.page.filter ? undefined : state.comparison?.counts?.[side];
+      const total = state.comparison?.counts?.[side];
       const hasMore = state.page.sideHasMore?.[side];
       // An unfiltered side may have commits on later pages; show its heading as soon as the count is known.
       if (!rows.length && !(hasMore && total > 0)) continue;
       const count = total ?? rows.length;
-      const badge = total == null && hasMore ? t('history.groupCountAtLeast', { count }) : countText('history.groupCount', count);
-      entries.push({ side, badge });
+      const countLabel = total == null && hasMore ? t('history.groupCountAtLeast', { count }) : countText('history.groupCount', count);
+      entries.push({ side, count, countLabel });
       if (collapsed) continue;
       const size = hasMore ? -1 : rows.length;
       for (const [index, row] of rows.entries()) entries.push({ row, side, index, size });
@@ -215,8 +225,8 @@
     return `${state.meta.compare[side].label} ${t('history.branchOnlySuffix')}`;
   }
 
-  function sectionRow({ side, badge }) {
-    const label = `${sectionLabel(side)} · ${badge}`;
+  function sectionRow({ side, count, countLabel }) {
+    const label = `${sectionLabel(side)} · ${countLabel}`;
     const expanded = !state.meta.compare.collapsed.includes(side);
     const line = button(`commit-section ${side}`, '', () => send('toggleComparisonGroup', { side }), label);
     line.dataset.section = side;
@@ -224,7 +234,7 @@
     line.setAttribute('aria-label', label);
     const branch = el('span', 'section-label');
     branch.append(el('span', 'ellipsis', state.meta.compare[side].label), el('span', '', ` ${t('history.branchOnlySuffix')}`));
-    line.append(codicon(expanded ? 'chevron-down' : 'chevron-right', 'section-chevron'), branch, el('span', 'pill section-count', badge));
+    line.append(codicon(expanded ? 'chevron-down' : 'chevron-right', 'section-chevron'), branch, el('span', 'count-badge', String(count)));
     return line;
   }
 
@@ -240,7 +250,8 @@
     if (!force && painted === key) return;
     painted = key;
     const laneLimit = Math.max(1, Math.min(DRAW_LANES, Math.floor((width * .25 - 5) / LANE)));
-    commits.dataset.columns = state.commitColumns.join(' ');
+    scroll.closest('.log-pane').style.setProperty('--commit-lane-width', `${Math.min(laneLimit, state.page.columns || 1) * LANE + 5}px`);
+    filterRow.style.setProperty('--commit-gutter', `${scroll.offsetWidth - width}px`);
     const focused = document.activeElement?.closest('.commit-row, .commit-section');
     const oid = focused?.dataset.oid;
     const section = focused?.dataset.section;
@@ -300,13 +311,31 @@
     });
   }
 
-  const filterInput = $('filter-text');
-  let filterTimer, composingFilter = false;
+  const filterRow = $('commit-filters');
+  const filterToggle = $('toggle-filters');
+  const filterInputs = ['message', 'author', 'date'].map(key => [key, $(`filter-${key}`)]);
+  const filterTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+  let filterTimer, composingFilter = false, filtersOpen = false;
+  const isComparing = meta => Boolean(meta.compare);
+  function syncFilterInputs() {
+    clearTimeout(filterTimer);
+    filterTimer = undefined;
+    composingFilter = false;
+    for (const [key, input] of filterInputs) input.value = state.page.filter?.[key] ?? '';
+  }
+  function readFilter() {
+    const filter = Object.fromEntries(filterInputs.map(([key, input]) => [key, input.value.trim()]));
+    return Object.values(filter).some(Boolean) ? { ...filter, timeZone: filter.date ? filterTimeZone : '' } : null;
+  }
+  const appliedFilter = filter => JSON.stringify(filter) === JSON.stringify(state.page.filter ?? null);
   function sendFilter(delay = 0) {
     clearTimeout(filterTimer);
+    filterTimer = undefined;
+    if (isComparing(state.meta)) return;
     const run = () => {
       filterTimer = undefined;
-      if (!filterInput.disabled && filterInput.value.trim() !== state.page.filter) send('setFilter', { text: filterInput.value });
+      const filter = readFilter();
+      if (!isComparing(state.meta) && !filterToggle.disabled && !appliedFilter(filter)) send('setFilter', { filter });
     };
     if (delay) filterTimer = setTimeout(run, delay);
     else run();
@@ -316,7 +345,7 @@
     const { meta, comparison } = state;
     const ready = Boolean(meta.repository && !meta.message);
     const mode = meta.compare;
-    const comparing = Boolean(mode || meta.compareDraft);
+    const comparing = isComparing(meta);
     const picking = Boolean(meta.pickingEndpoint);
     const selector = (id, label, { title = label, hidden = false } = {}) => {
       const control = $(id);
@@ -324,18 +353,22 @@
       control.disabled = !ready || picking;
       control.title = title;
       control.setAttribute('aria-label', title);
-      control.replaceChildren(el('span', 'ellipsis', label), codicon('chevron-down', 'selector-chevron'));
+      control.lastElementChild.textContent = label;
     };
-    const base = mode?.left.label ?? meta.compareDraft ?? meta.range ?? t('history.pickRange');
+    const base = mode?.left.label ?? meta.range ?? t('history.pickRange');
     const target = mode?.right.label ?? t('history.selectTarget');
     selector('range', base, { title: comparing ? t('history.baseLabel', { name: base }) : base });
     selector('target', target, { title: mode ? t('history.targetLabel', { name: target }) : target, hidden: !comparing });
-    filterInput.disabled = !ready;
-    $('commit-columns').disabled = !state.generation;
+    filterToggle.hidden = comparing;
+    filterToggle.disabled = !ready || comparing;
+    filterRow.hidden = comparing || !filtersOpen;
+    filterToggle.setAttribute('aria-expanded', String(!filterRow.hidden));
+    filterToggle.classList.toggle('filter-active', Boolean(state.page.filter));
+    filterToggle.title = t(state.page.filter ? 'history.filterActive' : 'history.filterCommits');
+    filterToggle.setAttribute('aria-label', filterToggle.title);
+    for (const [, input] of filterInputs) input.disabled = filterToggle.disabled;
     $('refresh').disabled = !meta.repository || picking;
-    $('start-compare').hidden = comparing;
-    $('start-compare').disabled = !ready || !meta.canCompare;
-    $('compare-bar').hidden = !comparing;
+    $('exit-compare').hidden = !comparing;
     $('swap').hidden = !mode;
     $('swap').disabled = !ready || picking;
     const notices = [meta.shallow && t('history.shallow'), mode?.stale && t('history.stale'),
@@ -404,20 +437,25 @@
     updateFileSelection(source, next);
   }
 
-  function fileRow(file, source, inTree = false) {
+  function fileRow(file, source, depth) {
+    const inTree = depth !== undefined;
     const path = file.from ? `${file.from} → ${file.path}` : file.path;
     const separator = file.path.lastIndexOf('/');
     const name = file.path.slice(separator + 1);
     const label = STATUS[file.status] || t('history.statusChange');
     const note = file.ambiguous ? t('history.cannotCombine') : file.includesGap ? t('history.includesUnselected') : '';
-    const row = button('file-row', '', event => selectFile(event, file, source), [label, path, note].filter(Boolean).join(' · '));
+    const row = button(inTree ? 'file-row tree-file' : 'file-row', '', event => selectFile(event, file, source),
+      [label, path, note].filter(Boolean).join(' · '));
     row.dataset.fileId = file.id;
+    if (inTree) row.style.setProperty('--tree-depth', depth);
     // A single click only moves the selection; the Diff opens on double click.
     row.addEventListener('dblclick', () => { if (!file.ambiguous) send('openDiff', { token: file.id }); });
     markFileSelection(row, state.selectedFiles[source].has(file.id));
     const fileLabel = el('span', 'file-label');
     fileLabel.append(el('span', `file-name ellipsis status-${file.status}`, name));
     if (!inTree && separator >= 0) fileLabel.append(el('span', 'file-directory ellipsis', file.path.slice(0, separator)));
+    const icon = fileIcons.icon(file.path, false);
+    if (icon) row.append(icon);
     row.append(fileLabel);
     if (file.submodule) row.append(el('span', 'submodule', t('history.submodule')));
     if (note) row.append(codicon('warning', 'file-warning'));
@@ -429,48 +467,104 @@
     return row;
   }
 
-  function fileFolder(label, open, onToggle, className = 'file-folder') {
-    const entry = el('details', className);
+  function fileFolder(label, key, open, onToggle, iconPath, depth) {
+    const entry = el('details', iconPath ? 'file-folder tree-folder' : 'file-folder parent-group');
     const summary = el('summary');
+    summary.dataset.fileFolder = key;
+    summary.append(codicon('chevron-down', 'tree-arrow'));
+    const icon = iconPath && fileIcons.icon(iconPath, true);
+    if (icon) summary.append(icon);
     summary.append(el('span', 'file-name ellipsis', label, label));
-    const children = el('div', 'file-children');
+    const inTree = depth !== undefined;
+    const children = el('div', inTree ? 'tree-children' : 'file-children');
+    if (inTree) entry.style.setProperty('--tree-depth', depth);
     entry.append(summary, children);
     entry.open = open;
     entry.addEventListener('toggle', () => { if (entry.isConnected) onToggle(entry.open); });
     return { entry, children };
   }
 
-  function fileTree(root, list, source, scope) {
-    const tree = { dirs: new Map(), files: [] };
-    list.forEach(file => {
+  const sortedFileLists = new WeakMap();
+  const fileTrees = new WeakMap();
+
+  function sortedFiles(list) {
+    if (!sortedFileLists.has(list)) {
+      sortedFileLists.set(list, [...list].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    }
+    return sortedFileLists.get(list);
+  }
+
+  function indexFileTree(list) {
+    const cached = fileTrees.get(list);
+    if (cached) return cached;
+    const tree = { dirs: new Map(), entries: [] };
+    list.forEach((file, index) => {
       const raw = atob(file.pathKey).split('/');
       const names = file.path.split('/');
       let folder = tree;
       for (let i = 0; i < raw.length - 1; i++) {
-        if (!folder.dirs.has(raw[i])) folder.dirs.set(raw[i], {
-          name: names[i], key: `${source}:${scope}:${btoa(raw.slice(0, i + 1).join('/'))}`, dirs: new Map(), files: []
-        });
-        folder = folder.dirs.get(raw[i]);
+        let dir = folder.dirs.get(raw[i]);
+        if (!dir) {
+          dir = { name: names[i], pathKey: btoa(raw.slice(0, i + 1).join('/')),
+            iconPath: names.slice(0, i + 1).join('/'), index, dirs: new Map(), entries: [] };
+          folder.dirs.set(raw[i], dir);
+          folder.entries.push(dir);
+        }
+        folder = dir;
       }
-      folder.files.push(file);
+      folder.entries.push({ index });
     });
-    const fill = (container, folder) => {
-      for (const dir of folder.dirs.values()) {
-        const { entry, children } = fileFolder(dir.name, state.directories.get(dir.key) ?? true,
-          open => state.directories.set(dir.key, open));
-        fill(children, dir);
-        container.append(entry);
-      }
-      for (const file of folder.files) container.append(fileRow(file, source, true));
-    };
-    fill(root, tree);
+    fileTrees.set(list, tree);
+    return tree;
   }
 
-  function renderFileBatch(root, list, source, scope, limit, showMore) {
-    const shown = list.slice(0, limit);
-    if (state.filesLayout === 'tree') fileTree(root, shown, source, scope);
-    else for (const file of shown) root.append(fileRow(file, source));
-    if (shown.length < list.length) root.append(button('link retry', t('history.moreFiles'), showMore));
+  function fileTree(root, list, source, scope, limit) {
+    const { compact = true, separator = '/' } = state.treeOptions ?? {};
+    const fill = (container, folder, depth, topLevel = false) => {
+      // Entries are inserted in full-path order; a directory takes its first file's position.
+      for (const node of folder.entries) {
+        if (node.index >= limit) break;
+        if (!node.dirs) { container.append(fileRow(list[node.index], source, depth)); continue; }
+        const key = `${source}:${scope}:${node.pathKey}`;
+        let end = node;
+        let label = node.name;
+        // Explorer keeps the repository's immediate children separate; use the entire list for deeper chains.
+        while (compact && !topLevel && end.entries.length === 1 && end.dirs.size === 1) {
+          [end] = end.entries;
+          label += `${separator}${end.name}`;
+        }
+        const { entry, children } = fileFolder(label, key, state.directories.get(key) ?? true,
+          open => state.directories.set(key, open), end.iconPath, depth);
+        fill(children, end, depth + 1);
+        container.append(entry);
+      }
+    };
+    fill(root, indexFileTree(list), scope ? 1 : 0, true);
+  }
+
+  const filePageEnds = new Map();
+  const filePagination = new IntersectionObserver(entries => {
+    if (!files.clientHeight) return;
+    for (const { target, isIntersecting } of entries) {
+      const next = filePageEnds.get(target);
+      if (!next || !isIntersecting || target.closest('details:not([open])')) continue;
+      next();
+      // Rendering replaces the sentinels, so the remaining entries are stale.
+      break;
+    }
+  }, { root: files, rootMargin: `0px 0px ${8 * ROW}px 0px` });
+
+  function renderFileBatch(root, list, source, scope, limit, next) {
+    const sorted = sortedFiles(list);
+    if (state.filesLayout === 'tree') fileTree(root, sorted, source, scope, limit);
+    else for (const file of sorted.slice(0, limit)) root.append(fileRow(file, source));
+    if (limit < list.length) {
+      const end = el('div', 'file-page-end');
+      end.setAttribute('aria-hidden', 'true');
+      root.append(end);
+      filePageEnds.set(end, next);
+      filePagination.observe(end);
+    }
   }
 
   function renderParentGroup(root, group) {
@@ -478,33 +572,47 @@
     const view = state.parentViews.get(oid) || { open: false, limit: FILE_BATCH };
     state.parentViews.set(oid, view);
     const title = t('history.changesToParent', { parent: [short(oid), subject].filter(Boolean).join(' ') });
-    const { entry, children } = fileFolder(title, view.open, open => {
+    const inTree = state.filesLayout === 'tree';
+    const { entry, children } = fileFolder(title, `parent:${oid}`, view.open, open => {
       view.open = open;
       if (open && !children.hasChildNodes()) fill();
-    }, 'file-folder parent-group');
-    const fill = () => {
-      children.replaceChildren();
-      renderFileBatch(children, list, 'commit', oid, view.limit, () => { view.limit += FILE_BATCH; fill(); });
-    };
+    }, undefined, inTree ? 0 : undefined);
+    const fill = () => renderFileBatch(children, list, 'commit', oid, view.limit, () => {
+      view.limit += FILE_BATCH;
+      renderFiles();
+    });
     if (entry.open) fill();
     root.append(entry);
   }
 
-  // Both history modes share one tab strip and panel; only File Diff is comparison-specific.
-  function renderFileTabs(comparing, snapshot) {
-    const activeTab = fileTabs[Number(snapshot)];
-    const restoreFocus = !comparing && document.activeElement === fileTabs[1];
-    fileTabs[1].hidden = !comparing;
+  // Both history modes share one tab strip and panel; only Diff is comparison-specific.
+  function renderFileTabs(comparing, snapshot, count, countLabel) {
+    const activeTab = activeFileTab(snapshot);
+    const restoreFocus = !comparing && document.activeElement === diffTab;
+    diffTab.hidden = !comparing;
     for (const tab of fileTabs) {
       tab.setAttribute('aria-selected', String(tab === activeTab));
       tab.tabIndex = tab === activeTab ? 0 : -1;
+      if (tab === activeTab && countLabel) tab.setAttribute('aria-description', countLabel);
+      else tab.removeAttribute('aria-description');
     }
+    fileCount.hidden = count === undefined;
+    fileCount.textContent = count ?? '';
+    fileCount.title = countLabel;
+    if (fileCount.parentElement !== activeTab) activeTab.append(fileCount);
     files.setAttribute('aria-labelledby', activeTab.id);
     if (restoreFocus) activeTab.focus();
   }
 
   function renderFiles() {
-    const { selection, comparison, meta } = state;
+    filePagination.disconnect();
+    filePageEnds.clear();
+    const { selection, comparison, meta, treeOptions } = state;
+    const indent = Number(treeOptions?.indent);
+    files.style.setProperty('--tree-indent', `${Number.isFinite(indent) ? Math.max(0, Math.min(indent, 40)) : 8}px`);
+    files.dataset.indentGuides = treeOptions?.guides ?? 'onHover';
+    files.classList.toggle('hide-tree-arrows', fileIcons.hidesArrows);
+    files.classList.toggle('align-tree-icons', Boolean(fileIcons.alignFileIconsWithArrows));
     const snapshot = Boolean(meta.compare && state.snapshot);
     const workingTree = Boolean(meta.compare?.workingTree);
     const multi = !snapshot && selection.selected?.length > 1;
@@ -517,17 +625,18 @@
     for (const group of parentGroups) for (const file of group.files) state.filesById.set(file.id, file);
     const active = document.activeElement;
     const restoreFocus = active !== files && files.contains(active);
-    const focusedFile = active?.dataset.fileId;
+    const { fileId: focusedFile, fileFolder: focusedFolder } = active?.dataset || {};
     const layoutLabel = t(state.filesLayout === 'tree' ? 'history.viewList' : 'history.viewTree');
-    $('file-layout').title = layoutLabel;
-    $('file-layout').setAttribute('aria-label', layoutLabel);
-    $('file-layout').querySelector('.layout-label').textContent = layoutLabel;
-    $('file-layout').querySelector('.codicon').className = `codicon codicon-${state.filesLayout === 'tree' ? 'list-flat' : 'list-tree'}`;
-    $('file-layout').disabled = Boolean(meta.message);
-    renderFileTabs(Boolean(meta.compare), snapshot);
-    $('file-count').textContent = meta.message || packet?.selectionOverLimit ? '' : multi
-      ? t('history.combinedSummary', { selected: selection.selected.length, count: list.length })
-      : (packet?.files ? countText('history.fileCount', list.length) : '');
+    fileLayout.title = layoutLabel;
+    fileLayout.setAttribute('aria-label', layoutLabel);
+    fileLayout.lastElementChild.textContent = layoutLabel;
+    fileLayout.firstElementChild.className = `codicon codicon-${state.filesLayout === 'tree' ? 'list-flat' : 'list-tree'}`;
+    fileLayout.disabled = Boolean(meta.message);
+    const count = !meta.message && !packet?.selectionOverLimit && packet?.files ? list.length : undefined;
+    const countLabel = count === undefined ? '' : multi
+      ? t('history.combinedSummary', { selected: selection.selected.length, count })
+      : countText('history.fileCount', count);
+    renderFileTabs(Boolean(meta.compare), snapshot, count, countLabel);
     const caption = $('snapshot-caption');
     caption.hidden = !snapshot || Boolean(meta.message);
     if (caption.hidden) {
@@ -566,8 +675,9 @@
     files.dataset.tab = currentTab;
     files.scrollTop = offset;
     if (restoreFocus) {
-      const row = focusedFile && files.querySelector(`[data-file-id="${CSS.escape(focusedFile)}"]`);
-      (row || files).focus({ preventScroll: true });
+      const target = focusedFile ? files.querySelector(`[data-file-id="${CSS.escape(focusedFile)}"]`)
+        : focusedFolder && files.querySelector(`[data-file-folder="${CSS.escape(focusedFolder)}"]`);
+      (target || files).focus({ preventScroll: true });
     }
   }
 
@@ -657,11 +767,11 @@
     const plain = !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
     const key = event.key.toLowerCase();
     const all = modified && key === 'a', copy = modified && key === 'c';
-    const clear = plain && key === 'escape', edit = plain && key === 'f2';
-    if (!all && !copy && !clear && !edit) return;
+    const clear = plain && key === 'escape', edit = plain && key === 'f2', editSource = plain && key === 'f4';
+    if (!all && !copy && !clear && !edit && !editSource) return;
     const inLog = scroll.contains(target), inFiles = files.contains(target);
     const source = inLog ? 'log' : inFiles ? files.dataset.tab : undefined;
-    if (edit && !inLog) return;
+    if ((edit && !inLog) || (editSource && !inFiles)) return;
     if (copy && !(inLog ? state.selectedCommits.size : state.selectedFiles[source]?.size)) return;
     if (all || clear) window.getSelection()?.removeAllRanges();
     if (!inLog && !inFiles) return;
@@ -669,6 +779,15 @@
     // Prevent the Webview window from also forwarding the shortcut to the workbench.
     event.stopPropagation();
     if (event.repeat) return;
+    if (editSource) {
+      const selected = state.selectedFiles[source];
+      const id = target.closest('.file-row')?.dataset.fileId ?? (selected?.size === 1 ? selected.values().next().value : undefined);
+      const file = state.filesById.get(id);
+      if (file && !file.ambiguous && (state.fileMenus.get(id) ?? file.sourceCandidate)) {
+        send('editFileSource', { context: { ...baseContext('file'), gbSource: source, gbToken: id } });
+      }
+      return;
+    }
     if (copy) return send('copySelection', { source, revision: state.selection.revision });
     if (edit) {
       const [oid] = state.selectedCommits;
@@ -696,22 +815,33 @@
   });
 
   for (const [id, intent] of Object.entries({ range: 'chooseRange', target: 'chooseTarget', refresh: 'refresh',
-    'start-compare': 'startComparison', swap: 'swap', 'exit-compare': 'exitComparison', 'commit-columns': 'chooseColumns' })) {
+    swap: 'swap', 'exit-compare': 'exitComparison' })) {
     $(id).addEventListener('click', () => send(intent));
   }
-  filterInput.addEventListener('input', event => { if (!event.isComposing) sendFilter(220); });
-  filterInput.addEventListener('compositionstart', () => {
-    composingFilter = true;
-    clearTimeout(filterTimer);
-    filterTimer = undefined;
+  filterToggle.addEventListener('click', () => {
+    if (filterToggle.disabled) return;
+    filtersOpen = !filtersOpen;
+    renderHeader();
+    if (filtersOpen) {
+      setPane('log');
+      filterInputs[0][1].focus();
+    }
   });
-  filterInput.addEventListener('compositionend', () => { composingFilter = false; sendFilter(220); });
-  filterInput.addEventListener('keydown', event => {
-    if (event.isComposing) return;
-    if (event.key === 'Enter') { event.preventDefault(); sendFilter(); }
-    else if (event.key === 'Escape' && filterInput.value) { event.preventDefault(); filterInput.value = ''; sendFilter(); }
-  });
-  $('file-layout').addEventListener('click', () => {
+  for (const [, input] of filterInputs) {
+    input.addEventListener('input', event => { if (!event.isComposing) sendFilter(220); });
+    input.addEventListener('compositionstart', () => {
+      composingFilter = true;
+      clearTimeout(filterTimer);
+      filterTimer = undefined;
+    });
+    input.addEventListener('compositionend', () => { composingFilter = false; sendFilter(220); });
+    input.addEventListener('keydown', event => {
+      if (event.isComposing) return;
+      if (event.key === 'Enter') { event.preventDefault(); sendFilter(); }
+      else if (event.key === 'Escape' && input.value) { event.preventDefault(); input.value = ''; sendFilter(); }
+    });
+  }
+  fileLayout.addEventListener('click', () => {
     state.filesLayout = state.filesLayout === 'tree' ? 'list' : 'tree';
     send('filesLayout', { layout: state.filesLayout });
     renderFiles();
@@ -729,9 +859,9 @@
   }
 
   for (const [index, tab] of fileTabs.entries()) {
-    tab.addEventListener('click', () => showFileTab(index === 1));
+    tab.addEventListener('click', () => showFileTab(tab === diffTab));
     tab.addEventListener('keydown', event => {
-      if (fileTabs[1].hidden || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+      if (diffTab.hidden || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
       let next;
       if (event.key === 'Home') next = 0;
       else if (event.key === 'End') next = fileTabs.length - 1;
@@ -739,30 +869,44 @@
       else return;
       event.preventDefault();
       event.stopPropagation();
-      showFileTab(next === 1);
-      fileTabs[next].focus();
+      const nextTab = fileTabs[next];
+      showFileTab(nextTab === diffTab);
+      nextTab.focus();
     });
   }
   paneControls.forEach(control => control.addEventListener('click', () => setPane(control.dataset.pane)));
   scroll.addEventListener('scroll', onViewport, { passive: true });
   new ResizeObserver(onViewport).observe(scroll);
 
-  splitter.addEventListener('pointerdown', event => {
-    if (event.button === 0) { splitter.setPointerCapture(event.pointerId); event.preventDefault(); }
-  });
-  splitter.addEventListener('pointermove', event => {
-    if (!splitter.hasPointerCapture(event.pointerId)) return;
-    const { left, width } = panes.getBoundingClientRect();
-    const position = Math.max(260, Math.min(width - 250, event.clientX - left));
-    panes.style.setProperty('--split', `${position / width * 100}%`);
-  });
+  function dragSplit(handle, container, property, min, max) {
+    handle.addEventListener('pointerdown', event => {
+      if (event.button === 0) { handle.setPointerCapture(event.pointerId); event.preventDefault(); }
+    });
+    handle.addEventListener('pointermove', event => {
+      if (!handle.hasPointerCapture(event.pointerId)) return;
+      const { left, width } = container.getBoundingClientRect();
+      const position = Math.max(min, Math.min(width - max, event.clientX - left));
+      container.style.setProperty(property, `${position / width * 100}%`);
+    });
+  }
+  dragSplit(splitter, panes, '--split', 260, 255);
+  const workbench = $('workbench');
+  dragSplit($('branch-splitter'), workbench, '--branch-width', 150, 365);
+  const sides = [...document.querySelectorAll('[data-workbench-side]')];
+  function showWorkbenchSide(side) {
+    workbench.dataset.side = side;
+    for (const item of sides) press(item, item.dataset.workbenchSide === side);
+  }
+  for (const control of sides) control.addEventListener('click', () => showWorkbenchSide(control.dataset.workbenchSide));
 
   window.addEventListener('message', ({ data: packet }) => {
     if (!packet || !Number.isInteger(packet.generation)) return;
     const { type, payload, generation, repoId } = packet;
+    if (type === 'fileIcons') { fileIcons.update(payload); return; }
     if (type === 'reset') {
       if (generation < state.generation) return;
-      const syncFilter = !state.generation || repoId !== state.repoId;
+      const comparing = isComparing(payload.meta);
+      const syncFilter = !state.generation || repoId !== state.repoId || comparing !== isComparing(state.meta);
       if (generation !== state.generation || repoId !== state.repoId) {
         const nextMode = payload.meta.compare;
         const keepSnapshot = payload.keepSnapshot && state.repoId === repoId;
@@ -783,16 +927,15 @@
         if (!keepSnapshot) setPane('log');
       }
       Object.assign(state, payload, { generation, repoId, pageIntent: false, comparison: payload.comparison });
+      fileIcons.setOptions(payload.treeOptions ?? {});
       state.badges = new Map(payload.meta.badges);
       state.rowsByOid = new Map(state.rows.map(row => [row.oid, row]));
       state.known = new Set(state.rowsByOid.keys());
       buildEntries();
       state.selectedCommits = new Set(state.selection.selected);
       if (syncFilter) {
-        clearTimeout(filterTimer);
-        filterTimer = undefined;
-        filterInput.value = payload.page.filter;
-      } else if (!composingFilter && !filterTimer && filterInput.value.trim() !== payload.page.filter) {
+        syncFilterInputs();
+      } else if (!comparing && !composingFilter && !filterTimer && !appliedFilter(readFilter())) {
         // A reset may be acknowledging an older query while the user is typing.
         sendFilter(220);
       }
@@ -805,7 +948,9 @@
           buildEntries();
           break;
         case 'meta': {
+          const changedMode = isComparing(payload) !== isComparing(state.meta);
           state.meta = payload;
+          if (changedMode) syncFilterInputs();
           state.badges = new Map(payload.badges);
           // Worktree changes can make a previously missing path available.
           state.fileMenus.clear();
@@ -826,7 +971,6 @@
           renderRows(true);
           onViewport();
           return;
-        case 'commitColumns': state.commitColumns = payload; renderRows(true); return;
         case 'comparison':
           for (const file of state.comparison?.files ?? []) state.fileMenus.delete(file.id);
           state.comparison = payload;
@@ -851,11 +995,18 @@
           state.selectedCommits = new Set(payload.selected);
           break;
         }
+        case 'fileTreeOptions':
+          state.treeOptions = payload;
+          fileIcons.setOptions(payload);
+          renderFiles();
+          return;
         case 'fileMenu': state.fileMenus.set(payload.token, payload.editSource); return;
+        case 'showHistoryPane': showWorkbenchSide('history'); return;
         case 'editPrompt': renderEdit(payload); return;
         default: return;
       }
     }
+    if (type === 'reset' || type === 'meta') renderBranches(state.meta.branches);
     renderHeader();
     renderRows(true);
     renderLogStatus();

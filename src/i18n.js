@@ -21,7 +21,7 @@ const t = (key, values) => active.t(key, values);
 const locale = () => active.locale;
 
 function historyMessages() {
-  return Object.fromEntries(Object.entries(active.messages).filter(([key]) => key.startsWith('history.')));
+  return Object.fromEntries(Object.entries(active.messages).filter(([key]) => /^(history|branch|command|view)\./.test(key)));
 }
 
 module.exports = { configureLocale, createLocalizer, historyMessages, locale, t };

@@ -7,7 +7,7 @@ const { createHash } = require('node:crypto');
 const { t } = require('../i18n');
 const { GitError } = require('./gitClient');
 const { parseRefs, parseLog, parseCommit, parseRawDiff, filePath, REF_FORMAT, LOG_FORMAT } = require('./parse');
-const { searchHistory } = require('./historySearch');
+const { normalizeHistoryFilter, searchHistory } = require('./historySearch');
 const { regularMode, safeWorktreeFile } = require('./worktreePaths');
 const { isOid, shortOid, stripLineEnd, BranchError } = require('../util/format');
 
@@ -112,14 +112,14 @@ class GitReads {
       revs = side === 'left' ? [`${right}..${left}`] : side === 'right' ? [`${left}..${right}`] : ['--left-right', `${left}...${right}`];
     }
     const input = compare ? undefined : `${tips.map(assertOid).join('\n')}\n`;
-    const text = filter?.trim().toLowerCase();
+    filter = normalizeHistoryFilter(filter);
     const base = ['log', '-z', '--topo-order', '--no-decorate', '--no-show-signature', '--no-notes',
-      `--format=tformat:${LOG_FORMAT}${text ? '%x00%b' : ''}`, ...revs];
-    if (!text) {
+      `--format=tformat:${LOG_FORMAT}${filter?.message ? '%x00%b' : ''}`, ...revs];
+    if (!filter) {
       const rows = parseLog(await this.client.text([...base, `--skip=${skip}`, `--max-count=${limit + 1}`, '--'], { signal, input }), side);
       return { commits: rows.slice(0, limit), hasMore: rows.length > limit, scanned: skip + Math.min(rows.length, limit) };
     }
-    return searchHistory(this.client, base, { signal, input, side, text, limit, start: scan ?? 0 });
+    return searchHistory(this.client, base, { signal, input, side, filter, limit, start: scan ?? 0 });
   }
 
   /** Bounded topology index for comparison lanes, independent of commit metadata pages. */

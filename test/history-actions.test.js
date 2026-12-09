@@ -165,7 +165,7 @@ test('Squash Into an earlier commit applies the staged patch there, replays late
   assert.equal(await repo.git('show', 'HEAD:later.txt'), 'later\n');
   assert.equal(await repo.reads.resolveCommit('HEAD^^'), root);
   assert.equal(await repo.git('status', '--porcelain'), '');
-  assert.match(await repo.git('stash', 'list'), /Git Branch Squash /);
+  assert.match(await repo.git('stash', 'list'), /VS Code Git Squash /);
 });
 
 test('Squash refuses an unplaceable staged patch without changing the existing index or checkout', async t => {

@@ -11,7 +11,7 @@ const { BranchError, shortOid } = require('../util/format');
 const PAGE = 120;
 const MAX_HISTORY = 960;
 const MAX_TEXT = 1024 * 1024;
-const workingSide = file => ({ path: file });
+const workingSide = path => ({ path, mode: '100644', pathKey: Buffer.from(path).toString('base64') });
 const normalized = text => text.replaceAll('\r\n', '\n');
 const noEditor = () => new BranchError(t('editor.noFile'));
 
@@ -97,8 +97,9 @@ class EditorActions {
     if (!before && !byRef) throw new BranchError(t('history.noRepositoryVersion'));
     const text = await repo.reads.blob(before);
     guard();
+    const source = workingSide(file);
     await this.documents.openTextDiff(file, t('editor.compareCaption', { name }), { side: before, text },
-      { side: workingSide(file), text: this.editorText(doc) });
+      { side: source, text: this.editorText(doc) }, { repo, change: { new: source } });
   }
 
   async showHistory(uri, selection) {
@@ -124,7 +125,8 @@ class EditorActions {
     const [before, after] = await Promise.all([git.fileAt(row.parents[0], row.oldPath), git.fileAt(row.oid, row.newPath)]);
     const [left, right] = await Promise.all([repo.reads.blob(before), repo.reads.blob(after)]);
     guard();
-    await this.documents.openTextDiff(row.newPath || row.oldPath, shortOid(row.oid), { side: before, text: left }, { side: after, text: right });
+    await this.documents.openTextDiff(row.newPath || row.oldPath, shortOid(row.oid), { side: before, text: left }, { side: after, text: right },
+      { repo, change: { new: workingSide(file) } });
   }
 
   async pickCommit({ doc, file, git, guard }, oid, title, { range, revisionsOnly } = {}) {

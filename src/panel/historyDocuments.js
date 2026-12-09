@@ -6,6 +6,7 @@ const { t } = require('../i18n');
 const { editableFileSide, repositoryVersion } = require('../git/selectedChanges');
 const { regularMode, safeWorktreeFile } = require('../git/worktreePaths');
 const { BranchError, isOid } = require('../util/format');
+const { mapSourceLine } = require('./sourcePosition');
 
 const SCHEME = 'git-branch-history';
 const MAX_RECENT = 40;
@@ -13,6 +14,7 @@ const MAX_RECENT = 40;
 class HistoryDocuments {
   constructor() {
     this.documents = new Map();
+    this.diffSources = new Map();
     this.pending = new Set();
     this.tabs = vscode.window.tabGroups?.onDidChangeTabs(() => this.prune());
   }
@@ -43,6 +45,9 @@ class HistoryDocuments {
       if (recent <= MAX_RECENT) break;
       if (!protectedKeys.has(key)) { this.documents.delete(key); recent--; }
     }
+    for (const [key, source] of this.diffSources) {
+      if (!this.documents.has(key) || !this.documents.has(source.original)) this.diffSources.delete(key);
+    }
   }
 
   async show(snapshots, open) {
@@ -64,12 +69,13 @@ class HistoryDocuments {
       read(change.old, change.worktreeBefore), read(change.new, change.workingTree && !change.worktreeBefore)
     ]);
     if (!isCurrent()) return;
-    await this.openTextDiff(change.path, change.caption, { side: change.old, text: before }, { side: change.new, text: after });
+    await this.openTextDiff(change.path, change.caption, { side: change.old, text: before }, { side: change.new, text: after }, { repo, change });
   }
 
-  async openTextDiff(file, caption, before, after) {
+  async openTextDiff(file, caption, before, after, source) {
     const left = this.add(before.side, file, before.text);
     const right = this.add(after.side, file, after.text);
+    if (source) this.diffSources.set(right.toString(), { ...source, original: left.toString() });
     const pathLabel = before.side?.path && before.side.path !== file ? `${before.side.path} → ${file}` : file;
     await this.show([left, right], () => vscode.commands.executeCommand('vscode.diff', left, right, `${pathLabel} · ${caption}`, { preview: true }));
   }
@@ -79,7 +85,29 @@ class HistoryDocuments {
     await this.show([uri], () => vscode.window.showTextDocument(uri, { preview: true }));
   }
 
-  async openSource(repo, change, guard) {
+  async editDiffSource(isOpenRepository) {
+    const activeInput = () => vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+    const input = activeInput();
+    if (!(input instanceof vscode.TabInputTextDiff)) return;
+    const source = this.diffSources.get(input.modified.toString());
+    if (!source || source.original !== input.original.toString()) return;
+    const { repo, change } = source;
+    const editor = vscode.window.activeTextEditor;
+    const activeKey = editor?.document.uri.toString();
+    const text = activeKey === source.original || activeKey === input.modified.toString() ? this.documents.get(activeKey) : undefined;
+    const cursor = text === undefined ? undefined : { text, position: editor.selection.active };
+    const guard = () => {
+      const current = activeInput();
+      if (!vscode.workspace.isTrusted || !isOpenRepository(repo) || !(current instanceof vscode.TabInputTextDiff) ||
+          current.original.toString() !== source.original || current.modified.toString() !== input.modified.toString()) {
+        throw new BranchError(t('history.staleAction'));
+      }
+    };
+    guard();
+    await this.openSource(repo, change, guard, cursor);
+  }
+
+  async openSource(repo, change, guard, cursor) {
     const side = editableFileSide(change);
     if (!regularMode(side?.mode)) throw new BranchError(t('git.worktreeNotRegular'));
     const { parts } = await safeWorktreeFile(repo.root.fsPath, side.pathKey);
@@ -88,7 +116,14 @@ class HistoryDocuments {
     const document = await vscode.workspace.openTextDocument(uri);
     await safeWorktreeFile(repo.root.fsPath, side.pathKey);
     guard();
-    await vscode.window.showTextDocument(document, { preview: true });
+    const options = { preview: true };
+    if (cursor) {
+      const { line, character } = cursor.position;
+      const mapped = mapSourceLine(cursor.text, document.getText(), line);
+      const position = document.validatePosition(new vscode.Position(mapped, character));
+      options.selection = new vscode.Range(position, position);
+    }
+    await vscode.window.showTextDocument(document, options);
   }
 
   async openVersion(repo, change, guard) {
@@ -100,7 +135,7 @@ class HistoryDocuments {
     await this.show([uri], () => vscode.window.showTextDocument(uri, { preview: true }));
   }
 
-  dispose() { this.tabs?.dispose(); this.pending.clear(); this.documents.clear(); }
+  dispose() { this.tabs?.dispose(); this.pending.clear(); this.documents.clear(); this.diffSources.clear(); }
 }
 
 module.exports = { HistoryDocuments, SCHEME };

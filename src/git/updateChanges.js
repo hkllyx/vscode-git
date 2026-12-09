@@ -25,7 +25,7 @@ class UpdateStash {
     this.client = client;
     this.reads = reads;
     this.base = base;
-    this.label = `Git Branch ${operation} ${randomUUID()}`;
+    this.label = `${t('extension.name')} ${operation} ${randomUUID()}`;
   }
 
   async save() {

@@ -412,7 +412,7 @@ test('update restores both staged and unstaged bytes by stash OID, not by shared
   assert.equal(await local.read('ignored.txt'), 'ignored text');
   assert.equal(await local.reads.resolveCommit('refs/stash'), existing);
   const entries = await local.git('stash', 'list', '--format=%gs');
-  assert.match(entries, /other worktree stash\n.*Git Branch Update.*\n.*already there/);
+  assert.match(entries, /other worktree stash\n.*VS Code Git Update.*\n.*already there/);
   await noReceipts(local);
 });
 

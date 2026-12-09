@@ -18,10 +18,13 @@ for (const language of ['', '.zh-cn', '.zh-tw']) {
   assert.deepEqual(Object.keys(catalog).sort(), keys, `${file} has different message keys`);
   for (const key of keys) {
     assert.ok(typeof catalog[key] === 'string' && catalog[key].trim(), `${file}: empty or invalid message ${key}`);
+    assert.doesNotMatch(catalog[key], /\bGit Branch\b/, `${file}: old extension name in ${key}`);
     assert.deepEqual(placeholders(catalog[key]), placeholders(english[key]), `${file}: placeholder mismatch in ${key}`);
   }
+  assert.equal(catalog['extension.name'], manifest.displayName);
 }
-const requiredMessages = [manifest.description, ...contributes.commands.map(command => command.title),
+const requiredMessages = [manifest.description, ...contributes.commands.flatMap(({ title, category }) => [title, category]),
+  ...contributes.submenus.map(submenu => submenu.label),
   ...contributes.viewsContainers.panel.map(container => container.title),
   ...Object.values(contributes.views).flatMap(views => views.map(view => view.name))];
 for (const message of requiredMessages) {
@@ -47,13 +50,21 @@ const gitPanel = contributes.viewsContainers.panel.find(view => view.id === 'git
 assert.equal(gitPanel?.title, '%view.gitPanel%');
 assert.equal(english['view.gitPanel'], 'Git');
 const gitViews = contributes.views[gitPanel.id];
-assert.deepEqual(gitViews.map(view => [view.id, view.type ?? 'tree']), [
-  ['git-branch.branches', 'tree'], ['git-branch.log', 'webview']
+assert.deepEqual(gitViews, [{ id: 'git-branch.log', name: '%view.gitPanel%', type: 'webview' }]);
+assert.deepEqual(manifest.activationEvents, ['onView:git-branch.log']);
+assert.deepEqual(contributes.keybindings, [
+  { command: 'git-branch.editSource', key: 'f4',
+    when: '(webview == git-branch.log || webviewId == git-branch.log) && gbArea == file && gbCanEditSource && isWorkspaceTrusted' },
+  { command: 'git-branch.editDiffSource', key: 'f4',
+    when: 'isInDiffEditor && editorTextFocus && resourceScheme == git-branch-history && isWorkspaceTrusted' }
 ]);
-assert.ok(!contributes.views.scm?.some(view => view.id === 'git-branch.branches'));
-for (const binding of contributes.keybindings) {
-  assert.ok(contributedCommands.has(binding.command), `Unknown keybinding command: ${binding.command}`);
-  assert.match(binding.when, /focusedView == git-branch\.branches && listFocus && !inputFocus/);
+const { actions } = require('../src/panel/branchView');
+const branchScope = '(webview == git-branch.log || webviewId == git-branch.log) && gbArea == branch && gbBranchKind ';
+const branchMenus = contributes.menus['webview/context'].filter(item => item.when.includes('gbArea == branch'));
+assert.deepEqual(branchMenus.map(item => item.command), [...actions.keys()].map(action => `git-branch.${action}`));
+for (const [index, kinds] of [...actions.values()].entries()) {
+  const condition = kinds.length === 1 ? `== ${kinds[0]}` : `=~ /^(${kinds.join('|')})$/`;
+  assert.equal(branchMenus[index].when, branchScope + condition);
 }
 for (const container of contributes.viewsContainers.panel) {
   assert.match(container.id, /^[0-9A-Za-z_-]+$/);
@@ -63,9 +74,13 @@ for (const container of contributes.viewsContainers.panel) {
 
 const html = read('src/panel/graphController.js');
 const graph = read('media/graph.js');
-for (const [, id] of graph.matchAll(/\$\('([\w-]+)'\)/g)) assert.ok(html.includes(`id="${id}"`), `Webview HTML is missing #${id}`);
+const toolbarIds = new Set(Array.from(html.matchAll(/\btoolbarButton\('([\w-]+)'/g), match => match[1]));
+for (const [, id] of graph.matchAll(/\$\('([\w-]+)'\)/g)) {
+  assert.ok(html.includes(`id="${id}"`) || toolbarIds.has(id), `Webview HTML is missing #${id}`);
+}
 for (const [, file] of html.matchAll(/\basset\('([^']+)'\)/g)) assert.ok(fs.existsSync(path.join(root, 'media', file)));
 const css = read('media/graph.css');
+assert.doesNotMatch(css, /\bGit Branch\b/, 'Old extension name in Webview CSS');
 for (const [, file] of css.matchAll(/url\(['"]?([^'"\s)]+)['"]?\)/g)) {
   assert.ok(fs.existsSync(path.join(root, 'media', file)), `Missing Webview CSS asset: ${file}`);
 }
@@ -86,7 +101,8 @@ for (const file of runtimeModules) {
   const source = fs.readFileSync(file, 'utf8');
   const label = path.relative(root, file);
   assert.ok(!/\p{Script=Han}/u.test(source), `${label}: keep UI text in the message catalogs`);
-  for (const [, helper, key] of source.matchAll(/(?:(\bcountText)\(\s*)?['"]((?:view|command|repo|branch|action|git|history)\.[a-zA-Z][\w]*)['"]/g)) {
+  assert.doesNotMatch(source, /\bGit Branch\b/, `${label}: old extension name`);
+  for (const [, helper, key] of source.matchAll(/(?:(\bcountText)\(\s*)?['"]((?:extension|view|command|repo|branch|action|git|history)\.[a-zA-Z][\w]*)['"]/g)) {
     for (const candidate of helper ? [`${key}One`, `${key}Other`] : [key]) {
       assert.ok(Object.hasOwn(english, candidate), `${label}: missing message ${candidate}`);
     }

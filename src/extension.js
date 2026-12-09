@@ -4,8 +4,7 @@ const path = require('node:path');
 const vscode = require('vscode');
 const { configureLocale, t } = require('./i18n');
 const { RepoRegistry } = require('./model/repoModel');
-const { BranchesProvider } = require('./views/branchesProvider');
-const { BranchActivation } = require('./views/branchActivation');
+const { actions: branchActions, toolbarActions } = require('./panel/branchView');
 const { deleteRemoteBranch } = require('./views/branchDeletion');
 const { EditorActions } = require('./views/editorActions');
 const { refSections, sectionRefs, refAppearance } = require('./views/refPresentation');
@@ -21,41 +20,31 @@ const { BranchError, errorText, shortOid } = require('./util/format');
 function activate(context) {
   configureLocale(vscode.env.language);
   const registry = new RepoRegistry(context);
-  const branches = new BranchesProvider(registry);
-  const tree = vscode.window.createTreeView('git-branch.branches', { treeDataProvider: branches });
-  const branchActivation = new BranchActivation();
   const documents = new HistoryDocuments();
   const ui = new WorkbenchActions(registry);
   const editorActions = new EditorActions(registry, documents, (...args) => ui.pickRef(...args));
   const history = new GraphController(context, registry, documents, ui);
   ui.history = history;
-  let activeRepo = registry.active;
-  let hasMultipleRepositories;
-  const updateRepositoryPresentation = () => {
-    const multiple = registry.repositories.size > 1;
-    tree.description = multiple ? registry.active?.name : undefined;
-    if (hasMultipleRepositories !== multiple) {
-      hasMultipleRepositories = multiple;
-      void vscode.commands.executeCommand('setContext', 'git-branch.hasMultipleRepositories', multiple);
-    }
-  };
-  context.subscriptions.push(registry, branches, tree, history, documents,
+  context.subscriptions.push(registry, history, documents,
     vscode.workspace.registerTextDocumentContentProvider(SCHEME, documents),
-    vscode.window.registerWebviewViewProvider('git-branch.log', history, { webviewOptions: { retainContextWhenHidden: true } }),
-    tree.onDidChangeSelection(({ selection }) => branchActivation.selectionChanged(selection[0])),
-    tree.onDidChangeVisibility(() => branchActivation.reset()),
-    registry.onChange(() => {
-      if (activeRepo !== registry.active) branchActivation.reset();
-      activeRepo = registry.active;
-      updateRepositoryPresentation();
-      branches.refresh();
-    }));
-  updateRepositoryPresentation();
-  void vscode.commands.executeCommand('setContext', 'git-branch.tagsVisible', registry.showTags);
-  const register = (id, action) => context.subscriptions.push(vscode.commands.registerCommand(`git-branch.${id}`, async node => {
-    try { return await action(node); }
-    catch (error) { await ui.report(error, registry.active); }
+    vscode.window.registerWebviewViewProvider('git-branch.log', history, { webviewOptions: { retainContextWhenHidden: true } }));
+  const register = (id, action) => context.subscriptions.push(vscode.commands.registerCommand(`git-branch.${id}`, async context => {
+    try {
+      if (context?.gbArea === 'branch') {
+        if (id !== 'openHistory' && !vscode.workspace.isTrusted) return;
+        if (!history.visible || (context.webview ?? context.webviewId) !== 'git-branch.log') return;
+        return await action(history.branches.resolve(id, context));
+      }
+      return await action(context);
+    } catch (error) { await ui.report(error, registry.active); }
   }));
+  history.onBranchAction = (id, context) => {
+    if (branchActions.has(id)) return vscode.commands.executeCommand(`git-branch.${id}`, context);
+  };
+  history.onBranchToolbar = id => {
+    if (vscode.workspace.isTrusted && toolbarActions.has(id)) return vscode.commands.executeCommand(`git-branch.${id}`);
+  };
+  void vscode.commands.executeCommand('setContext', 'git-branch.tagsVisible', registry.showTags);
   register('refresh', () => registry.refresh());
   register('continueConflict', async () => {
     const repo = await ui.repo();
@@ -69,11 +58,7 @@ function activate(context) {
   register('showTags', () => ui.setTags(true));
   register('hideTags', () => ui.setTags(false));
   register('openLog', () => history.show());
-  register('activateRef', node => {
-    const nativeDoubleClick = vscode.workspace.getConfiguration('workbench.list').get('openMode') === 'doubleClick';
-    if (branchActivation.activate(node, nativeDoubleClick)) return ui.openHistory(node);
-  });
-  register('openHistory', node => { branchActivation.reset(); return ui.openHistory(node); });
+  register('openHistory', node => ui.openHistory(node));
   register('createFrom', node => node && ui.create(node));
   register('checkout', node => ui.checkout(node));
   register('checkoutRemote', node => ui.checkout(node));
@@ -89,16 +74,11 @@ function activate(context) {
   register('pullMerge', node => ui.integrate(node, 'merge', true));
   register('pullRebase', node => ui.integrate(node, 'rebase', true));
   register('newWorktree', node => ui.newWorktree(node));
-  register('copyBranchName', node => ui.copyBranchName(node ?? tree.selection[0], Boolean(node)));
+  register('copyBranchName', node => node && ui.copyBranchName(node, true));
   register('renameBranch', node => {
-    const selected = node ?? tree.selection[0];
-    if (selected?.ref?.startsWith(HEADS)) return ui.renameBranch(selected);
+    if (node?.ref?.startsWith(HEADS)) return ui.renameBranch(node);
   });
-  register('deleteBranch', node => {
-    if (node) return ui.deleteBranch(node);
-    const [selected] = tree.selection;
-    if (selected?.contextValue === 'gb-local' || selected?.contextValue === 'gb-remote') return ui.deleteBranch(selected);
-  });
+  register('deleteBranch', node => node && ui.deleteBranch(node));
   register('copyRevision', context => history.commitCommand('copyRevision', context));
   register('cherryPick', context => history.commitCommand('cherryPick', context));
   register('checkoutRevision', context => history.commitCommand('checkoutRevision', context));
@@ -116,6 +96,7 @@ function activate(context) {
   register('newTag', context => history.commitCommand('newTag', context));
   register('showDiff', context => history.fileCommand('showDiff', context));
   register('editSource', context => history.fileCommand('editSource', context));
+  register('editDiffSource', () => documents.editDiffSource(repo => registry.repositories.get(repo.id) === repo));
   register('openRepositoryVersion', context => history.fileCommand('openRepositoryVersion', context));
   register('applyFiles', context => history.fileCommand('applyFiles', context));
   const connection = vscode.workspace.isTrusted ? registry.connect() : Promise.resolve(registry.unavailable(t('repo.untrusted')));
@@ -132,7 +113,7 @@ class WorkbenchActions {
   async report(error, repo) {
     const notify = error.warning ? vscode.window.showWarningMessage : vscode.window.showErrorMessage;
     const action = error.terminal && repo ? [t('repo.openTerminal')] : [];
-    if (await notify(`Git Branch: ${errorText(error)}`, ...action) === action[0] && action.length) {
+    if (await notify(`${t('extension.name')}: ${errorText(error)}`, ...action) === action[0] && action.length) {
       vscode.window.createTerminal({ name: `Git · ${repo.name}`, cwd: repo.root }).show();
     }
   }

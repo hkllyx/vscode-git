@@ -17,7 +17,7 @@ async function main() {
     await repo.client.text(['fast-import', '--quiet'], { write: true, input: lines.join('\n') });
     await repo.git('commit-graph', 'write', '--reachable');
     const tips = [await repo.head()];
-    for (const [label, options] of [['first page', {}], ['no match', { filter: 'no such subject' }], ['sparse', { filter: 'rare needle', limit: 3 }]]) {
+    for (const [label, options] of [['first page', {}], ['no match', { filter: { message: 'no such subject' } }], ['sparse', { filter: { message: 'rare needle' }, limit: 3 }]]) {
       let scan = 0;
       const times = [];
       for (let page = 0; page < (label === 'sparse' ? 4 : 1); page++) {

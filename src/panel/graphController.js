@@ -7,22 +7,27 @@ const vscode = require('vscode');
 const { comparisonGroups } = require('../../media/historyRows');
 const { historyMessages, locale, t } = require('../i18n');
 const { GraphLayout } = require('../graph/layout');
+const { BranchView } = require('./branchView');
+const { readFileIconTheme } = require('./fileIconTheme');
 const { HEADS, sameHead } = require('../git/refs');
 const { MAX_SELECTION, WORKTREE, HistorySelection, historyTarget, resolveComparisonEndpoint, comparisonRef, combineChanges, mapWithLimit } = require('./historyState');
 const { selectedFileKeys, restoreFileKeys } = require('./fileSelection');
 const { editableFileSide, repositoryVersion, canApply, MAX_PATCH_FILES } = require('../git/selectedChanges');
 const { regularMode, safeWorktreeFile } = require('../git/worktreePaths');
 const { BranchError, errorText, shortOid } = require('../util/format');
+const { normalizeHistoryFilter } = require('../git/historySearch');
 
 const FILE_LAYOUT = 'git-branch.filesLayout';
-const COMMIT_COLUMNS = 'git-branch.historyColumns';
 const COMPARISON_SIDES = ['left', 'right'];
-const COLUMN_LABELS = { author: 'history.author', hash: 'history.columnHash', date: 'history.columnDate' };
-const DEFAULT_COLUMNS = ['author', 'date'];
 
 const HTML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escapeHtml = value => value.replace(/[&<>"']/g, char => HTML_ENTITIES[char]);
 const htmlText = key => escapeHtml(t(key));
+
+function toolbarButton(id, icon, key, attributes = '') {
+  const label = htmlText(key);
+  return `<button id="${id}" class="toolbar-action" type="button" aria-label="${label}" title="${label}"${attributes ? ` ${attributes}` : ''}><span class="codicon codicon-${icon}" aria-hidden="true"></span><span class="icon-label">${label}</span></button>`;
+}
 
 function reverseWorktreeChange(file) {
   const { old, new: next, status } = file;
@@ -52,19 +57,17 @@ class GraphController {
     this.registry = registry;
     this.documents = documents;
     this.ui = ui;
+    this.branches = new BranchView(registry);
     this.range = 'HEAD';
-    this.filter = '';
+    this.filter = null;
     this.collapsedGroups = new Set();
-    const savedColumns = context.workspaceState?.get(COMMIT_COLUMNS);
-    const visibleColumns = Array.isArray(savedColumns) ? savedColumns : DEFAULT_COLUMNS;
-    this.commitColumns = Object.keys(COLUMN_LABELS).filter(key => visibleColumns.includes(key));
     this.generation = 0;
     this.selectionRevision = 0;
     this.requests = new Map();
     this.viewSubs = [];
     this.changeId = 0;
     this.fileSelection = { commit: new Set(), snapshot: new Set() };
-    this.filesLayout = context.workspaceState?.get(FILE_LAYOUT) === 'tree' ? 'tree' : 'list';
+    this.filesLayout = context.workspaceState?.get(FILE_LAYOUT) === 'list' ? 'list' : 'tree';
     this.registrySub = registry.onChange(() => this.repoChanged());
     this.reset();
     this.repoChanged();
@@ -83,9 +86,30 @@ class GraphController {
         if (this.view === view) void this.onMessage(message).catch(error => this.ui.report(error, this.repo));
       }),
       view.onDidChangeVisibility(() => { if (this.visible) this.resume(); else this.pause(); }),
+      vscode.workspace.onDidChangeConfiguration(event => {
+        if (event.affectsConfiguration('workbench.iconTheme')) this.syncFileIcons(true);
+        if (['explorer.compactFolders', 'workbench.tree.indent', 'workbench.tree.renderIndentGuides',
+          'editor.accessibilitySupport', 'files.associations'].some(key => event.affectsConfiguration(key))) {
+          this.send('fileTreeOptions', this.fileTreeOptions());
+        }
+      }),
+      vscode.extensions.onDidChange(() => this.syncFileIcons(true)),
       view.onDidDispose(() => { if (this.view === view) this.releaseView(); })
     );
     view.webview.html = this.html(view.webview, media);
+  }
+
+  syncFileIcons(invalidate = false) {
+    if (invalidate) this.fileIconThemeId = undefined;
+    if (!this.visible) return;
+    const id = vscode.workspace.getConfiguration('workbench').get('iconTheme', 'vs-seti');
+    if (id === this.fileIconThemeId) return;
+    const { webview } = this.view;
+    const { roots, theme } = readFileIconTheme(id, vscode.extensions.all, file => webview.asWebviewUri(vscode.Uri.file(file)).toString());
+    webview.options = { ...webview.options, localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media'),
+      ...Array.from(roots, directory => vscode.Uri.file(directory))] };
+    this.fileIconThemeId = id;
+    this.send('fileIcons', theme);
   }
 
   async show() {
@@ -181,7 +205,7 @@ class GraphController {
       this.comparison = undefined;
       this.collapsedGroups.clear();
       this.range = 'HEAD';
-      this.filter = '';
+      this.filter = null;
       this.target = next?.snapshot ? historyTarget(next.snapshot, this.range, this.registry.showTags) : undefined;
       this.reset();
       return;
@@ -218,13 +242,15 @@ class GraphController {
       this.collapsedGroups.clear();
       this.reset();
     }
+    this.send('showHistoryPane');
   }
 
-  setFilter(text) {
-    const next = text.trim();
-    if (next === this.filter) return;
+  setFilter(value) {
+    if (this.comparison || this.endpointPick) return;
+    const next = normalizeHistoryFilter(value);
+    if (JSON.stringify(next) === JSON.stringify(this.filter)) return;
     this.filter = next;
-    this.reset(false, Boolean(this.comparison));
+    this.reset();
   }
 
   toggleComparisonGroup(side) {
@@ -239,49 +265,26 @@ class GraphController {
     if (this.selection.retain(oid => this.known.get(oid)?.side !== side)) return this.loadSelection();
   }
 
-  async chooseColumns() {
-    const items = Object.entries(COLUMN_LABELS).map(([key, label]) => ({ key, label: t(label), picked: this.commitColumns.includes(key) }));
-    const chosen = await vscode.window.showQuickPick(items, { canPickMany: true, title: t('history.chooseColumns') });
-    if (!chosen) return;
-    this.commitColumns = items.filter(item => chosen.includes(item)).map(item => item.key);
-    this.send('commitColumns', this.commitColumns);
-    await this.context.workspaceState?.update(COMMIT_COLUMNS, this.commitColumns);
-  }
-
-  comparisonBase() {
-    const snapshot = this.repo?.snapshot;
-    const ref = snapshot?.byRef.get(this.range);
-    if (ref?.oid && (ref.kind === 'local' || ref.kind === 'remote')) return { ref: ref.ref, label: ref.name };
-    // All Branches and tags are history ranges, not comparison branches.
-    const head = snapshot?.head;
-    if (head?.oid) return { ref: head.ref || 'HEAD', label: head.ref ? head.ref.slice(HEADS.length) : t('branch.headDetached') };
-  }
-
   cancelEndpointPick() {
     const previous = this.endpointPick;
     this.endpointPick = undefined;
-    previous?.request.abort();
+    previous?.abort();
   }
 
   async pickComparisonEndpoint(side) {
-    if (!this.canRead || this.endpointPick) return;
     const { repo, comparison } = this;
-    const base = !comparison && side === 'right' ? this.comparisonBase() : undefined;
-    if (!comparison && !base) return;
-    const request = new AbortController();
-    const pick = this.endpointPick = { base, request };
-    const { signal } = request;
-    const current = comparisonRef(comparison?.[side]);
-    const peer = comparison?.[side === 'left' ? 'right' : 'left'];
-    const exclude = base?.ref ?? comparisonRef(peer);
+    if (!comparison || !this.canRead || this.endpointPick) return;
+    const pick = this.endpointPick = new AbortController();
+    const { signal } = pick;
+    const current = comparisonRef(comparison[side]);
+    const peer = comparison[side === 'left' ? 'right' : 'left'];
+    const exclude = comparisonRef(peer);
     this.send('meta', this.meta());
     try {
       const ref = await this.ui.pickComparisonRef(repo, side, { exclude, current, signal });
       if (signal.aborted || !ref || ref === current || ref === exclude) return;
-      const [endpoint, resolvedBase] = await Promise.all([
-        resolveComparisonEndpoint(repo, ref), base && resolveComparisonEndpoint(repo, base.ref)
-      ]);
-      const left = resolvedBase ?? (side === 'left' ? endpoint : peer);
+      const endpoint = await resolveComparisonEndpoint(repo, ref);
+      const left = side === 'left' ? endpoint : peer;
       const right = side === 'right' ? endpoint : peer;
       if (!signal.aborted) this.compare(repo, left, right);
     } catch (error) {
@@ -300,6 +303,7 @@ class GraphController {
     this.comparison = { left, right };
     this.collapsedGroups.clear();
     this.reset();
+    this.send('showHistoryPane');
   }
 
   async compareWorktree(repo, left, check) {
@@ -322,12 +326,8 @@ class GraphController {
   }
 
   exitComparison() {
-    const picking = Boolean(this.endpointPick);
     this.cancelEndpointPick();
-    if (!this.comparison) {
-      if (picking) this.send('meta', this.meta());
-      return;
-    }
+    if (!this.comparison) return;
     this.comparison = undefined;
     this.collapsedGroups.clear();
     this.reset();
@@ -349,10 +349,10 @@ class GraphController {
       refs.set(snapshot.head.oid, [{ kind: 'head', name: 'HEAD', current: true }, ...badges]);
     }
     return {
+      branches: this.branches.packet(),
       repository: repo?.name,
       range: this.target?.label || 'HEAD', rangeKey: this.range, shallow: Boolean(snapshot?.shallow), head: snapshot?.head,
-      canCompare: Boolean(this.comparisonBase()), pickingEndpoint: Boolean(this.endpointPick),
-      compareDraft: this.endpointPick?.base?.label,
+      pickingEndpoint: Boolean(this.endpointPick),
       message: !repo ? this.registry.noRepositoryMessage : repo.error ? t('repo.readError', { detail: repo.error }) : !snapshot ? t('repo.reading') : undefined,
       compare: comparison ? {
         left: this.comparisonLabel(comparison.left), right: this.comparisonLabel(comparison.right),
@@ -373,17 +373,31 @@ class GraphController {
     const sideHasMore = this.comparison ? Object.fromEntries(COMPARISON_SIDES.map(side => [side, this.comparisonPages[side].hasMore])) : undefined;
     return { hasMore: this.hasMore, sideHasMore, loading: this.requests.has('page'), error: this.pageError,
       columns: Math.max(this.layout.columns, this.sideLayouts.left.columns, this.sideLayouts.right.columns),
-      filter: this.filter };
+      filter: this.comparison ? null : this.filter };
+  }
+
+  fileTreeOptions() {
+    const root = this.repo?.root;
+    const tree = vscode.workspace.getConfiguration('workbench.tree');
+    const accessibility = vscode.workspace.getConfiguration('editor').get('accessibilitySupport');
+    return {
+      compact: accessibility !== 'on' && vscode.workspace.getConfiguration('explorer').get('compactFolders', true),
+      separator: path.sep,
+      indent: tree.get('indent', 8), guides: tree.get('renderIndentGuides', 'onHover'),
+      rootPath: root?.fsPath.split(path.sep).join('/'),
+      associations: vscode.workspace.getConfiguration('files', root).get('associations', {})
+    };
   }
 
   sendReset() {
     this.send('reset', { meta: this.meta(), rows: this.rows, page: this.pageState(), filesLayout: this.filesLayout,
-      commitColumns: this.commitColumns, keepSnapshot: this.keepSnapshot,
+      treeOptions: this.fileTreeOptions(), keepSnapshot: this.keepSnapshot,
       selection: this.selectionPacket || { ...this.selection.asPacket(), revision: this.selectionRevision }, comparison: this.comparePacket,
       editPrompt: this.editPrompt?.packet });
   }
 
   resume() {
+    this.syncFileIcons();
     this.sendReset();
     if (!this.canRead) return;
     if (!this.pageLoaded && this.hasMore && !this.pageError) void this.loadPage();
@@ -411,7 +425,8 @@ class GraphController {
   async readWorktreeRow(repo, oid, version, side) {
     if (!oid) return;
     const subject = t('history.workingTreeCommit');
-    if (!subject.toLowerCase().includes(this.filter.toLowerCase())) return;
+    const { message, author, date } = (!side && this.filter) || {};
+    if (author || date || (message && !subject.toLowerCase().includes(message.toLowerCase()))) return;
     const changes = await this.worktreeChanges(repo, oid, version);
     // The virtual node attaches to the pinned HEAD, not to an arbitrary visible commit.
     if (changes.length) return { oid: `worktree:${oid}`, baseOid: oid, worktree: true, parents: [oid], side, subject };
@@ -481,11 +496,10 @@ class GraphController {
 
   async readComparisonPage(repo, compare, signal) {
     const cursors = this.comparisonPages;
-    const filter = this.filter;
     const sides = COMPARISON_SIDES.filter(side => cursors[side].hasMore);
     const results = await Promise.allSettled(sides.map(side => {
       const { scanned } = cursors[side];
-      return repo.reads.historyPage({ compare, compareSide: side, skip: scanned, scan: scanned, filter, signal });
+      return repo.reads.historyPage({ compare, compareSide: side, skip: scanned, scan: scanned, signal });
     }));
     const comparisonPages = { ...cursors };
     const commits = [];
@@ -523,7 +537,7 @@ class GraphController {
         if (row) rows.push(row);
         if (row !== null) this.historyWorktreeVersion = snapshot;
       }
-      if (first && hasMore && comparison && !this.filter) {
+      if (first && hasMore && comparison) {
         // Keep the list usable if the optional topology read is too large or slow.
         const topology = await repo.reads.comparisonTopology(comparison, { signal: request.signal }).catch(() => undefined);
         if (!this.active('page', request)) return;
@@ -914,6 +928,7 @@ class GraphController {
     if (!message || typeof message !== 'object' || !this.view) return;
     if (message.type === 'ready') {
       this.ready = true;
+      this.fileIconThemeId = undefined;
       this.fileSelection.commit.clear();
       this.fileSelection.snapshot.clear();
       if (this.visible) this.resume();
@@ -921,14 +936,13 @@ class GraphController {
     }
     if (!this.visible || message.generation !== this.generation || message.repoId !== this.repo?.id) return;
     switch (message.type) {
-      case 'chooseRange': return this.comparison || this.endpointPick ? this.pickComparisonEndpoint('left') : this.ui.chooseRange();
-      case 'chooseTarget':
-        if (this.comparison) return this.pickComparisonEndpoint('right');
-        return;
-      case 'startComparison':
-        if (!this.comparison) return this.pickComparisonEndpoint('right');
-        return;
-      case 'chooseColumns': return this.chooseColumns();
+      case 'branchAction': return this.onBranchAction?.(message.action, {
+        webview: 'git-branch.log', gbArea: 'branch', gbRepo: message.repoId,
+        gbRef: message.ref, gbBranchRevision: message.revision
+      });
+      case 'branchToolbar': return this.onBranchToolbar?.(message.action);
+      case 'chooseRange': return this.comparison ? this.pickComparisonEndpoint('left') : this.ui.chooseRange();
+      case 'chooseTarget': return this.pickComparisonEndpoint('right');
       case 'refresh': {
         if (this.endpointPick) return;
         const { repo, comparison } = this;
@@ -939,9 +953,7 @@ class GraphController {
         if (message.generation === this.generation) this.reset(true);
         return;
       }
-      case 'setFilter':
-        if (typeof message.text === 'string') return this.setFilter(message.text);
-        return;
+      case 'setFilter': return this.setFilter(message.filter);
       case 'toggleComparisonGroup': return this.toggleComparisonGroup(message.side);
       case 'loadMore': return this.loadPage();
       case 'selectAllCommits':
@@ -986,6 +998,7 @@ class GraphController {
         return;
       }
       case 'openDiff': return this.openDiff(message.token);
+      case 'editFileSource': return this.fileCommand('editSource', { ...message.context, webview: 'git-branch.log' });
       case 'swap':
         if (!this.comparison || this.endpointPick) return;
         this.comparison = { left: this.comparison.right, right: this.comparison.left };
@@ -1007,34 +1020,48 @@ class GraphController {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; img-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; img-src ${webview.cspSource}; font-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
 <link rel="stylesheet" href="${asset('graph.css')}">
 <title>${htmlText('view.history')}</title>
 </head>
 <body>
-<header id="toolbar" class="toolbar" aria-label="${htmlText('history.toolbar')}">
-  <button id="range" class="control range" type="button" title="${htmlText('history.pickRange')}">${escapeHtml(this.target?.label || 'HEAD')} ▾</button>
-  <button id="target" class="control range" type="button" title="${htmlText('history.selectTarget')}" hidden>${htmlText('history.selectTarget')} ▾</button>
-  <div class="filters" role="search">
-    <input id="filter-text" class="control filter-text" type="search" spellcheck="false" autocomplete="off"
-      placeholder="${htmlText('history.filterPlaceholder')}" aria-label="${htmlText('history.filterText')}" title="${htmlText('history.filterTextHint')}">
-  </div>
-  <button id="refresh" class="control icon" type="button" aria-label="${htmlText('command.refresh')}" title="${htmlText('command.refresh')}"><span class="codicon codicon-refresh" aria-hidden="true"></span><span class="refresh-label">${htmlText('command.refresh')}</span></button>
-  <button id="start-compare" class="control icon" type="button" aria-label="${htmlText('history.startCompare')}" title="${htmlText('history.startCompare')}"><span class="codicon codicon-git-compare" aria-hidden="true"></span><span class="icon-label">${htmlText('history.startCompare')}</span></button>
-  <div id="compare-bar" class="compare-bar" hidden>
-    <button id="swap" class="control icon" type="button" aria-label="${htmlText('history.swap')}" title="${htmlText('history.swap')}"><span class="codicon codicon-arrow-swap" aria-hidden="true"></span><span class="icon-label swap-label">${htmlText('history.swap')}</span></button>
-    <button id="exit-compare" class="control icon" type="button" aria-label="${htmlText('history.exitCompare')}" title="${htmlText('history.exitCompare')}"><span class="codicon codicon-close" aria-hidden="true"></span><span class="icon-label exit-label">${htmlText('history.exitCompare')}</span></button>
-  </div>
-  <button id="commit-columns" class="control icon" type="button" aria-label="${htmlText('history.chooseColumns')}" title="${htmlText('history.chooseColumns')}"><span class="codicon codicon-ellipsis" aria-hidden="true"></span><span class="columns-label">${htmlText('history.columns')}</span></button>
-</header>
-<div id="notices" class="notices" role="status" hidden></div>
-<nav class="compact-nav" aria-label="${htmlText('history.navigation')}">
+<nav class="workbench-nav" aria-label="${htmlText('history.navigation')}">
+  <button data-workbench-side="branches" aria-pressed="false" type="button">${htmlText('view.branches')}</button>
+  <button data-workbench-side="history" aria-pressed="true" type="button">${htmlText('view.history')}</button>
+</nav>
+<div id="workbench" class="git-workbench" data-side="history">
+  <aside id="branch-pane" class="branch-pane" aria-label="${htmlText('view.branches')}">
+    <header id="branch-toolbar" class="branch-toolbar"></header>
+    <div id="branch-list" class="branch-list scroll" role="group" aria-label="${htmlText('view.branches')}"></div>
+  </aside>
+  <div id="branch-splitter" class="splitter branch-splitter" aria-hidden="true"></div>
+  <section class="history-pane" aria-label="${htmlText('view.history')}">
+<nav id="compact-nav" class="compact-nav" aria-label="${htmlText('history.navigation')}">
   <button data-pane="log" aria-pressed="true" type="button">${htmlText('history.graph')}</button>
   <button data-pane="files" aria-pressed="false" type="button">${htmlText('history.files')}</button>
   <button data-pane="details" aria-pressed="false" type="button">${htmlText('history.details')}</button>
 </nav>
 <main id="panes" class="panes" data-pane="log">
   <section class="log-pane" aria-label="${htmlText('history.graph')}">
+<header id="toolbar" class="toolbar" aria-label="${htmlText('history.toolbar')}">
+  <button id="range" class="control range" type="button" aria-haspopup="dialog" title="${htmlText('history.pickRange')}"><span class="codicon codicon-git-branch" aria-hidden="true"></span><span class="ellipsis">${escapeHtml(this.target?.label || 'HEAD')}</span></button>
+  ${toolbarButton('swap', 'arrow-swap', 'history.swap', 'hidden')}
+  <button id="target" class="control range" type="button" aria-haspopup="dialog" title="${htmlText('history.selectTarget')}" hidden><span class="codicon codicon-git-branch" aria-hidden="true"></span><span class="ellipsis">${htmlText('history.selectTarget')}</span></button>
+  <div class="toolbar-actions history-tools">
+    ${toolbarButton('refresh', 'refresh', 'command.refresh')}
+    ${toolbarButton('exit-compare', 'close', 'history.exitCompare', 'hidden')}
+    ${toolbarButton('toggle-filters', 'filter', 'history.filterCommits', 'aria-expanded="false" aria-controls="commit-filters"')}
+  </div>
+</header>
+<div id="notices" class="notices" role="status" hidden></div>
+    <div id="commit-filters" class="commit-filters commit-grid" role="search" aria-label="${htmlText('history.filterCommits')}" hidden>
+      ${[
+        ['message', 'history.filterMessage'], ['author', 'history.author'], ['date', 'history.columnDate']
+      ].map(([field, key]) => `<input id="filter-${field}" class="control filter-input filter-${field}" type="search" maxlength="512"
+        spellcheck="false" autocomplete="off" placeholder="${htmlText(key)}" aria-label="${htmlText(key)}"
+        title="${htmlText(field === 'date' ? 'history.filterDateHint' : key)}"${field === 'date' ? ' aria-describedby="filter-date-hint"' : ''}>`).join('\n')}
+      <span id="filter-date-hint" hidden>${htmlText('history.filterDateHint')}</span>
+    </div>
     <div id="commits-scroll" class="scroll log-scroll" tabindex="-1" aria-description="${htmlText('history.selectionHint')}">
       <div id="top-spacer"></div><div id="commits" role="listbox" aria-label="${htmlText('history.commitList')}" aria-multiselectable="true"></div><div id="bottom-spacer"></div>
       <div id="log-status" class="log-status" role="status"></div>
@@ -1043,13 +1070,14 @@ class GraphController {
   <div id="splitter" class="splitter" aria-hidden="true"></div>
   <section class="right-pane" aria-label="${htmlText('history.filesAndDetails')}">
     <div id="file-pane" class="file-pane">
-      <div class="pane-header file-header">
+      <div class="toolbar file-header">
         <div id="file-tabs" class="file-tabs" role="tablist" aria-label="${htmlText('history.changedFiles')}">
-          <button id="commit-tab" class="file-tab" type="button" role="tab" aria-controls="files" aria-selected="true">${htmlText('history.commitFiles')}</button>
-          <button id="snapshot-tab" class="file-tab" type="button" role="tab" aria-controls="files" aria-selected="false" tabindex="-1" hidden>${htmlText('history.fileDiff')}</button>
+          <button id="snapshot-tab" class="file-tab" type="button" role="tab" aria-controls="files" aria-selected="false" tabindex="-1" hidden><span class="file-tab-dot" aria-hidden="true"></span>${htmlText('history.fileDiff')}</button>
+          <button id="commit-tab" class="file-tab" type="button" role="tab" aria-controls="files" aria-selected="true"><span class="file-tab-dot" aria-hidden="true"></span>${htmlText('history.commitFiles')}<span id="file-count" class="count-badge" aria-hidden="true" hidden></span></button>
         </div>
-        <span id="file-count" class="pill"></span>
-        <button id="file-layout" class="control icon file-layout" type="button" aria-label="${htmlText('history.viewTree')}" title="${htmlText('history.viewTree')}"><span class="codicon codicon-list-tree" aria-hidden="true"></span><span class="icon-label layout-label">${htmlText('history.viewTree')}</span></button>
+        <div class="toolbar-actions file-tools">
+          ${this.filesLayout === 'tree' ? toolbarButton('file-layout', 'list-flat', 'history.viewList') : toolbarButton('file-layout', 'list-tree', 'history.viewTree')}
+        </div>
       </div>
       <div id="files" class="scroll files" role="tabpanel" tabindex="-1" data-patch-limit="${MAX_PATCH_FILES}" aria-labelledby="commit-tab"></div>
       <footer id="snapshot-caption" class="snapshot-caption mono" hidden></footer>
@@ -1060,6 +1088,8 @@ class GraphController {
     </section>
   </section>
 </main>
+  </section>
+</div>
 <dialog id="edit-dialog" class="edit-dialog" aria-labelledby="edit-title">
   <form id="edit-form">
     <h2 id="edit-title">${htmlText('history.editTitle')}</h2>
@@ -1076,6 +1106,8 @@ class GraphController {
 <script nonce="${nonce}" src="${asset('translate.js')}"></script>
 <script nonce="${nonce}" src="${asset('commitTime.js')}"></script>
 <script nonce="${nonce}" src="${asset('historyRows.js')}"></script>
+<script nonce="${nonce}" src="${asset('branches.js')}"></script>
+<script nonce="${nonce}" src="${asset('fileIcons.js')}"></script>
 <script nonce="${nonce}" src="${asset('graph.js')}"></script>
 </body>
 </html>`;
