@@ -302,6 +302,10 @@ button.control.range:enabled:hover {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+.count-badge.tracking-badge {
+  color: var(--vscode-button-foreground, var(--vscode-foreground));
+  background: var(--vscode-button-background, var(--vscode-list-activeSelectionBackground));
+}
 .commit-section {
   width: 100%;
   height: var(--row-height);

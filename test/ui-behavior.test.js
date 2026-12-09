@@ -1768,7 +1768,7 @@ test('branch hovers retain name, tracking and current-branch accessibility in th
       if (kind === 'current') assert.equal(row.accessibleLabel, [...details, message('branch.current')].join('\n'));
       assert.equal(row.icon, kind === 'current' ? 'star-full' : kind === 'tag' ? 'tag' : kind === 'head' ? undefined : 'git-branch');
       assert.equal(row.description, undefined);
-      assert.deepEqual(row.trackingBadges, kind === 'local' ? ['↑2', '↓1'] : undefined);
+      assert.equal(row.trackingBadge, kind === 'local' ? '↑2 ↓1' : undefined);
     }
     const nonCommit = nodes.find(node => node.ref === blobTag.ref);
     assert.equal(nonCommit.kind, 'tagobject');

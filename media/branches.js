@@ -60,16 +60,16 @@
     }
 
     function rowFor(item) {
-      const { ref, kind, label, icon, description, tooltip, accessibleLabel, trackingBadges = [] } = item;
+      const { ref, kind, label, icon, description, tooltip, accessibleLabel, trackingBadge } = item;
       const row = button('branch-row', undefined, () => select(ref), tooltip);
       row.tabIndex = -1;
       row.dataset.branchRef = ref;
       row.dataset.branchKind = kind ?? '';
-      row.setAttribute('aria-label', [accessibleLabel || [label, description].filter(Boolean).join(' '), ...trackingBadges].join(' '));
+      row.setAttribute('aria-label', [accessibleLabel || label, !accessibleLabel && description, trackingBadge].filter(Boolean).join(' '));
       if (icon) row.append(codicon(icon, 'branch-icon'));
       row.append(el('span', 'ellipsis', label));
       if (description) row.append(el('span', 'branch-description', description));
-      for (const badge of trackingBadges) row.append(el('span', 'count-badge', badge));
+      if (trackingBadge) row.append(el('span', 'count-badge tracking-badge', trackingBadge));
       if (kind) {
         row.dataset.vscodeContext = JSON.stringify({ preventDefaultContextMenuItems: true, gbArea: 'branch',
           gbBranchKind: kind, gbRepo: current.repoId, gbBranchRevision: current.revision, gbRef: ref });

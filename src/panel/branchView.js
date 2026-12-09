@@ -26,12 +26,12 @@ function branchRow(item, head) {
   const kind = current ? 'current' : nonCommitTag ? 'tagobject' : item.oid ? item.kind : undefined;
   const tooltip = [refTooltip(item.name, item.upstream?.tracking), item.upstreamGone && t('branch.upstreamGone')].filter(Boolean).join('\n');
   const { ahead, behind } = !item.upstreamGone && item.trackingCount || {};
-  const trackingBadges = [ahead && `↑${ahead}`, behind && `↓${behind}`].filter(Boolean);
+  const trackingBadge = [ahead && `↑${ahead}`, behind && `↓${behind}`].filter(Boolean).join(' ');
   return {
     ref: item.ref, label: item.name, kind, icon, tooltip,
     accessibleLabel: [tooltip, current && t('branch.current'), nonCommitTag && t('branch.nonCommit')].filter(Boolean).join('\n'),
     description: item.upstreamGone ? '⚠' : nonCommitTag ? t('branch.nonCommit') : undefined,
-    trackingBadges: trackingBadges.length ? trackingBadges : undefined
+    trackingBadge: trackingBadge || undefined
   };
 }
 
