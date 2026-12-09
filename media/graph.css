@@ -388,7 +388,9 @@ button.control.range:enabled:hover {
 .file-name.status-A { color: var(--vscode-gitDecoration-addedResourceForeground); }
 .file-name.status-D { color: var(--vscode-gitDecoration-deletedResourceForeground); }
 .file-name:is(.status-M, .status-T, .status-B) { color: var(--vscode-gitDecoration-modifiedResourceForeground); }
-.file-name:is(.status-R, .status-C) { color: var(--vscode-gitDecoration-renamedResourceForeground); }
+.file-name.status-R { color: #b69cf4; }
+:is(.vscode-light, .vscode-high-contrast-light) .file-name.status-R { color: #6941a5; }
+.file-name.status-C { color: var(--vscode-gitDecoration-renamedResourceForeground); }
 .file-name.status-U { color: var(--vscode-gitDecoration-conflictingResourceForeground, var(--vscode-editorError-foreground)); }
 .file-label { display: flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; }
 .file-label .file-name { flex: 0 0 auto; max-inline-size: 100%; }
