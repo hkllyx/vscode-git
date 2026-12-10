@@ -1,15 +1,12 @@
 (() => {
   'use strict';
 
-  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
-  const localDay = date => `${String(date.getFullYear()).padStart(4, '0')}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-
   globalThis.gitBranchHistoryFilter = function ($, t, send, showLog) {
     const row = $('commit-filters'), toggle = $('toggle-filters'), type = $('filter-type');
-    const text = $('filter-text'), dates = $('filter-time'), preset = $('filter-preset');
-    const from = $('filter-from'), to = $('filter-to'), clear = $('filter-clear');
+    const text = $('filter-text'), dateTrigger = $('filter-date-range'), clear = $('filter-clear');
     const list = $('filter-paths'), error = $('filter-error');
-    const controls = [type, text, preset, from, to, clear];
+    const controls = [type, text, dateTrigger, clear];
+    const range = globalThis.gitBranchDateRangePicker($, t, publish);
     let open = false, applied = null, desired = null, timer, pathTimer;
     let requestId = 0, active = -1, paths = [];
     const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -29,10 +26,14 @@
       error.textContent = key ? t(key) : '';
       error.hidden = !key;
     }
+    function renderClear() {
+      clear.hidden = type.value === 'time' ? !range.hasValue() : !text.value && desired?.type !== type.value;
+    }
     function renderType() {
       const byTime = type.value === 'time', byPath = type.value === 'path';
-      $('filter-text-group').hidden = byTime;
-      dates.hidden = !byTime;
+      text.hidden = byTime;
+      dateTrigger.hidden = !byTime;
+      renderClear();
       const label = type.selectedOptions[0].textContent;
       text.setAttribute('aria-label', label);
       text.placeholder = label;
@@ -53,12 +54,16 @@
       toggle.title = t(applied ? 'history.filterActive' : 'history.filterCommits');
       toggle.setAttribute('aria-label', toggle.title);
       for (const control of controls) control.disabled = toggle.disabled;
-      if (row.hidden && (!list.hidden || pathTimer)) closePaths();
+      if (row.hidden) {
+        range.close();
+        if (!list.hidden || pathTimer) closePaths();
+      }
     }
     function publish(filter, delay = 0) {
       clearTimeout(timer);
       const run = () => {
         desired = filter;
+        renderClear();
         if (!toggle.disabled && !same(applied, desired)) send('setFilter', { filter: desired });
       };
       if (delay) timer = setTimeout(run, delay);
@@ -67,15 +72,6 @@
     function read() {
       const kind = type.value;
       invalid();
-      if (kind === 'time') {
-        if (!from.value && !to.value) return null;
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(from.value) || !/^\d{4}-\d{2}-\d{2}$/.test(to.value) ||
-            from.value.startsWith('0000') || to.value.startsWith('0000') || from.value > to.value) {
-          invalid('history.filterInvalidTime');
-          return undefined;
-        }
-        return { type: kind, from: from.value, to: to.value, timeZone };
-      }
       const value = kind === 'path' ? text.value : text.value.trim();
       if (!value.trim()) return null;
       if (kind === 'sha' && !/^[\da-f]{1,64}$/i.test(value)) {
@@ -95,8 +91,8 @@
       if (filter !== undefined) publish(filter, delay);
     }
     function clearFields() {
-      text.value = from.value = to.value = '';
-      preset.value = '0';
+      text.value = '';
+      range.set(null);
       closePaths();
       invalid();
     }
@@ -108,7 +104,7 @@
         desired = applied;
         clearFields();
         type.value = applied?.type ?? 'message';
-        if (applied?.type === 'time') { from.value = applied.from; to.value = applied.to; }
+        if (applied?.type === 'time') range.set(applied);
         else text.value = applied?.value ?? '';
         renderType();
       } else if (!toggle.disabled && !same(desired, applied)) {
@@ -163,7 +159,7 @@
       text.setAttribute('aria-expanded', String(!list.hidden));
     }
 
-    const focusField = () => (type.value === 'time' ? preset : text).focus();
+    const focusField = () => (type.value === 'time' ? dateTrigger : text).focus();
     toggle.addEventListener('click', () => {
       open = !open;
       render({ ready: !toggle.disabled, comparing: toggle.hidden, filter: applied });
@@ -172,6 +168,7 @@
     type.addEventListener('change', () => { clearFields(); renderType(); publish(null); });
     clear.addEventListener('click', () => { clearFields(); publish(null); focusField(); });
     const changeText = () => {
+      renderClear();
       if (type.value === 'path') { invalid(); queryPaths(); }
       else apply(220);
     };
@@ -192,16 +189,6 @@
         else { closePaths(); apply(); }
       } else if (event.key === 'Escape' && !list.hidden) { event.preventDefault(); closePaths(); }
     });
-    preset.addEventListener('change', () => {
-      const days = Number(preset.value);
-      if (!days) return;
-      const today = new Date(), first = new Date(today);
-      first.setDate(first.getDate() - days + 1);
-      from.value = localDay(first);
-      to.value = localDay(today);
-      apply();
-    });
-    for (const input of [from, to]) input.addEventListener('change', () => { preset.value = '0'; apply(); });
     renderType();
     return { render, reset, suggestions };
   };

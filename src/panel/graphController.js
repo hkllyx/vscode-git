@@ -1133,20 +1133,31 @@ class GraphController {
           ['path', 'history.filterPath'], ['sha', 'history.filterSha']].map(([value, key]) =>
           `<option value="${value}">${htmlText(key)}</option>`).join('')}
       </select>
-      <div id="filter-text-group" class="filter-text-group">
+      <div class="filter-field">
         <input id="filter-text" class="control filter-input" type="text" maxlength="512" spellcheck="false" autocomplete="off" aria-describedby="filter-error">
+        <button id="filter-date-range" class="control filter-input filter-date-range" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="filter-date-picker" hidden>
+          <span id="filter-date-summary" class="ellipsis">${htmlText('history.filterDateRange')}</span>
+        </button>
+        <button id="filter-clear" class="filter-clear" type="button" title="${htmlText('history.filterClear')}" aria-label="${htmlText('history.filterClear')}" hidden>×</button>
         <div id="filter-paths" class="filter-paths" role="listbox" aria-label="${htmlText('history.filterPath')}" hidden></div>
       </div>
-      <div id="filter-time" class="filter-time" hidden>
-        <select id="filter-preset" class="control filter-input" aria-label="${htmlText('history.filterPreset')}">
-          ${[[0, 'history.filterCustom'], [1, 'history.filterToday'], [3, 'history.filterDays3'],
-            [7, 'history.filterDays7'], [30, 'history.filterDays30']].map(([value, key]) =>
-            `<option value="${value}">${htmlText(key)}</option>`).join('')}
-        </select>
-        <label>${htmlText('history.filterFrom')} <input id="filter-from" class="control filter-input" type="date" aria-describedby="filter-error"></label>
-        <label>${htmlText('history.filterTo')} <input id="filter-to" class="control filter-input" type="date" aria-describedby="filter-error"></label>
-      </div>
-      <button id="filter-clear" class="control" type="button">${htmlText('history.filterClear')}</button>
+      <dialog id="filter-date-picker" class="filter-date-picker" aria-label="${htmlText('history.filterDateRange')}">
+        <div class="date-presets" role="group" aria-label="${htmlText('history.filterPreset')}">
+          ${[[1, 'history.filterToday'], [3, 'history.filterDays3'], [7, 'history.filterDays7'], [30, 'history.filterDays30']]
+            .map(([days, key]) => `<button type="button" data-days="${days}">${htmlText(key)}</button>`).join('')}
+        </div>
+        <div class="date-calendar">
+          <div class="date-navigation">
+            <button id="filter-date-prev" type="button" aria-label="${htmlText('history.filterPrevMonth')}"><span aria-hidden="true">‹</span></button>
+            <button id="filter-date-next" type="button" aria-label="${htmlText('history.filterNextMonth')}"><span aria-hidden="true">›</span></button>
+          </div>
+          <div id="filter-date-months" class="date-months"></div>
+        </div>
+        <footer class="date-footer">
+          <span id="filter-date-draft" class="ellipsis muted" role="status"></span>
+          <button id="filter-date-apply" class="control primary" type="button">${htmlText('history.filterApply')}</button>
+        </footer>
+      </dialog>
       <span id="filter-error" class="filter-error error" role="status" hidden></span>
     </div>
     <div id="commits-scroll" class="scroll log-scroll" tabindex="-1" aria-description="${htmlText('history.selectionHint')}">
@@ -1215,6 +1226,7 @@ class GraphController {
 <script nonce="${nonce}" src="${asset('branches.js')}"></script>
 <script nonce="${nonce}" src="${asset('fileIcons.js')}"></script>
 <script nonce="${nonce}" src="${asset('panelChoice.js')}"></script>
+<script nonce="${nonce}" src="${asset('dateRangePicker.js')}"></script>
 <script nonce="${nonce}" src="${asset('historyFilter.js')}"></script>
 <script nonce="${nonce}" src="${asset('graph.js')}"></script>
 </body>

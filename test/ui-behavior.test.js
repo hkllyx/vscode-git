@@ -1865,8 +1865,9 @@ test('history HTML embeds Codicons and restricts file-icon fonts to the Webview 
     assert.match(html, /id="refresh"[\s\S]*id="exit-compare"[\s\S]*id="toggle-filters"[^>]*aria-expanded="false" aria-controls="commit-filters"[^>]*>[^\n]*\r?\n\s*<\/div>/);
     assert.doesNotMatch(html, /id="show-files"|data-close-files/);
     assert.match(html, /id="commit-filters"[^>]* hidden>[\s\S]*id="filter-type"[\s\S]*value="message"[\s\S]*value="author"[\s\S]*value="time"[\s\S]*value="path"[\s\S]*value="sha"/);
-    assert.match(html, /id="filter-text"[\s\S]*id="filter-paths"[^>]*role="listbox"[\s\S]*id="filter-preset"[\s\S]*value="30"[\s\S]*id="filter-from"[\s\S]*id="filter-to"[\s\S]*id="commits-scroll"/);
-    assert.doesNotMatch(html, /id="(?:commit-columns|filter-message|filter-date)"/);
+    assert.match(html, /class="filter-field"[^>]*>[\s\S]*id="filter-text"[\s\S]*id="filter-date-range"[^>]*aria-controls="filter-date-picker"[\s\S]*id="filter-clear"[^>]*>×<\/button>[\s\S]*id="filter-paths"[^>]*role="listbox"[\s\S]*<\/div>\s*<\/div>/);
+    assert.match(html, /<dialog id="filter-date-picker"[\s\S]*data-days="30"[\s\S]*id="filter-date-months"[\s\S]*id="filter-date-apply"[\s\S]*<\/dialog>\s*<span id="filter-error"/);
+    assert.doesNotMatch(html, /id="(?:commit-columns|filter-message|filter-date|filter-from|filter-to|filter-preset)"/);
     assert.doesNotMatch(html, /id="log-title"/);
     assert.match(html, /id="files"[\s\S]*<footer id="snapshot-caption"[\s\S]*<section id="details" class="details"[\s\S]*<h2[^>]*><button id="detail-title"[^>]*aria-expanded="true" aria-controls="detail-content"/);
     assert.match(html, /id="detail-content" class="detail-content scroll" tabindex="0"/);
