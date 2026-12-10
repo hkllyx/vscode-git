@@ -23,10 +23,10 @@
       const down = below >= 155 || below >= above;
       popup.style.maxHeight = `${Math.max(0, compact ? window.innerHeight - 8 : down ? below : above)}px`;
       if (bounds.bottom <= 0 || bounds.top >= window.innerHeight) return close('cancel');
-      const preferredWidth = packet.search ? 390 : 270;
-      popup.style.width = `${Math.max(0, Math.min(Math.max(bounds.width, preferredWidth), window.innerWidth - 8))}px`;
-      popup.style.left = `${Math.max(4, Math.min(bounds.left, window.innerWidth - popup.offsetWidth - 4))}px`;
-      popup.style.top = `${compact ? 4 : down ? bounds.bottom + 3 : Math.max(4, bounds.top - popup.offsetHeight - 3)}px`;
+      popup.style.setProperty('--choice-min-width', `${Math.max(bounds.width, packet.search ? 390 : 270)}px`);
+      const { width, height } = popup.getBoundingClientRect();
+      popup.style.left = `${Math.max(4, Math.min(bounds.left, window.innerWidth - width - 4))}px`;
+      popup.style.top = `${compact ? 4 : down ? bounds.bottom + 3 : Math.max(4, bounds.top - height - 3)}px`;
     }
 
     function clear(focus) {
@@ -71,11 +71,13 @@
         row.setAttribute('role', 'option');
         row.setAttribute('aria-selected', 'false');
         if (icon) row.append(codicon(icon));
+        const content = el('div', 'choice-content');
         const text = el('div', 'choice-text');
         text.append(el('span', 'ellipsis', label));
         if (detail) text.append(el('small', 'ellipsis muted', detail));
-        row.append(text);
-        if (description) row.append(el('span', 'choice-description muted', description));
+        content.append(text);
+        if (description) content.append(el('span', 'choice-description ellipsis muted', description));
+        row.append(content);
         if (index === packet.marked) {
           row.setAttribute('aria-current', 'true');
           const marker = el('span', 'choice-marker', '✓');

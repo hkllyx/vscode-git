@@ -477,10 +477,14 @@ button.file-row.selected { background: var(--vscode-list-inactiveSelectionBackgr
 .control.primary:enabled:hover { background: var(--vscode-button-hoverBackground); }
 
 .panel-choice {
+  --choice-max-width: calc(100vw - 8px);
   position: fixed;
   z-index: 12;
   display: flex;
   flex-direction: column;
+  width: max-content;
+  min-width: min(var(--choice-min-width, 0px), var(--choice-max-width));
+  max-width: var(--choice-max-width);
   overflow: hidden;
   background: var(--vscode-quickInput-background, var(--panel));
   color: var(--vscode-quickInput-foreground, var(--vscode-foreground));
@@ -509,8 +513,19 @@ button.file-row.selected { background: var(--vscode-list-inactiveSelectionBackgr
   background: var(--vscode-quickInputList-focusBackground, var(--vscode-list-activeSelectionBackground));
   color: var(--vscode-quickInputList-focusForeground, var(--vscode-list-activeSelectionForeground));
 }
-.choice-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
-.choice-option .codicon, .choice-description, .choice-marker { flex: none; }
+.choice-content {
+  display: grid;
+  grid-template-columns: minmax(0, max-content);
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  align-items: center;
+  gap: 5px;
+  flex: auto;
+  min-width: 0;
+}
+.choice-text { display: flex; flex-direction: column; }
+.choice-description { justify-self: end; max-width: 100%; }
+.choice-option .codicon, .choice-marker { flex: none; }
 .choice-option[aria-selected='true'] .muted { color: inherit; }
 
 .worktree-pick-controls { display: grid; gap: 4px; padding: 4px 8px; }
