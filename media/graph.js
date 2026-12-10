@@ -440,11 +440,12 @@
     return row;
   }
 
-  function fileFolder(label, key, open, onToggle, iconPath, depth) {
+  function fileFolder(label, key, open, onToggle, iconPath, depth, control) {
     const entry = el('details', iconPath ? 'file-folder tree-folder' : 'file-folder parent-group');
     const summary = el('summary');
     summary.dataset.fileFolder = key;
     summary.append(codicon('chevron-down', 'tree-arrow'));
+    if (control) summary.append(control);
     const icon = iconPath && fileIcons.icon(iconPath, true);
     if (icon) summary.append(icon);
     summary.append(el('span', 'file-name ellipsis', label, label));
@@ -491,7 +492,7 @@
     return tree;
   }
 
-  function fileTree(root, list, source, scope, limit, rowFor) {
+  function fileTree(root, list, source, scope, limit, rowFor, folderControl) {
     const { compact = true, separator = '/' } = state.treeOptions ?? {};
     const fill = (container, folder, depth, topLevel = false) => {
       // Entries are inserted in full-path order; a directory takes its first file's position.
@@ -507,7 +508,7 @@
           label += `${separator}${end.name}`;
         }
         const { entry, children } = fileFolder(label, key, state.directories.get(key) ?? true,
-          open => state.directories.set(key, open), end.iconPath, depth);
+          open => state.directories.set(key, open), end.iconPath, depth, folderControl?.(end, list, key));
         fill(children, end, depth + 1);
         container.append(entry);
       }
@@ -527,9 +528,9 @@
     }
   }, { root: files, rootMargin: `0px 0px ${8 * ROW}px 0px` });
 
-  function renderFileBatch(root, list, source, scope, limit, next, rowFor = fileRow) {
+  function renderFileBatch(root, list, source, scope, limit, next, rowFor = fileRow, folderControl) {
     const sorted = sortedFiles(list);
-    if (state.filesLayout === 'tree') fileTree(root, sorted, source, scope, limit, rowFor);
+    if (state.filesLayout === 'tree') fileTree(root, sorted, source, scope, limit, rowFor, folderControl);
     else for (const file of sorted.slice(0, limit)) root.append(rowFor(file, source));
     if (limit < list.length) {
       const end = el('div', 'file-page-end');
@@ -580,22 +581,67 @@
   const pickTitle = $('worktree-pick-title');
   const pickControls = $('worktree-pick-controls');
   const pickSearch = $('worktree-pick-search');
+  const pickAll = $('worktree-pick-all');
   const pickFooter = $('worktree-pick-footer');
   const pickAccept = $('worktree-pick-accept');
   const pickAmend = $('worktree-pick-amend');
   let worktreePick;
+  const pickFolders = new Map();
 
   function updateWorktreeCount() {
-    const { packet, selected } = worktreePick;
+    const { packet, selected, visible } = worktreePick;
     const count = selected.size;
+    const atLimit = count >= packet.limit;
     $('worktree-pick-count').textContent = t('history.worktreePickedCount', { count, total: packet.files.length });
     pickAccept.disabled = pickAmend.disabled = !count;
-    $('worktree-pick-hint').textContent = count === packet.limit ? packet.limitHint : packet.hint;
-    for (const checkbox of files.querySelectorAll('input[type=checkbox]')) checkbox.disabled = count === packet.limit && !checkbox.checked;
+    $('worktree-pick-hint').textContent = atLimit ? packet.limitHint : packet.hint;
+    const matching = visible.reduce((total, file) => total + Number(selected.has(file.id)), 0);
+    const clear = matching > 0 && (matching === visible.length || atLimit);
+    pickAll.dataset.clear = String(clear);
+    pickAll.textContent = t(clear ? 'history.worktreeDeselectAll' : 'history.worktreeSelectAll');
+    pickAll.disabled = !visible.length || (atLimit && !matching);
+    for (const checkbox of files.querySelectorAll('[data-pick-file]')) {
+      checkbox.checked = selected.has(checkbox.dataset.pickFile);
+      checkbox.disabled = atLimit && !checkbox.checked;
+    }
+    for (const [checkbox, ids] of pickFolders) {
+      let checked = 0;
+      for (const id of ids) if (selected.has(id)) checked++;
+      checkbox.checked = checked === ids.length;
+      checkbox.indeterminate = checked > 0 && !checkbox.checked;
+      checkbox.disabled = atLimit && !checked;
+    }
+  }
+
+  function setWorktreeSelection(ids, check) {
+    const { selected, packet } = worktreePick;
+    for (const id of ids) {
+      if (!check) selected.delete(id);
+      else if (selected.size < packet.limit) selected.add(id);
+      else break;
+    }
+    updateWorktreeCount();
+  }
+
+  function worktreeFolderCheckbox(folder, list, key) {
+    const ids = [];
+    const collect = node => {
+      if (node.dirs) node.entries.forEach(collect);
+      else ids.push(list[node.index].id);
+    };
+    collect(folder); // Include collapsed and not-yet-rendered descendants of the filtered tree.
+    const checkbox = el('input', 'worktree-pick-folder-checkbox');
+    checkbox.type = 'checkbox';
+    checkbox.dataset.pickFolder = key;
+    checkbox.setAttribute('aria-label', t('history.worktreeSelectFolder', { path: folder.iconPath }));
+    checkbox.addEventListener('click', event => event.stopPropagation());
+    checkbox.addEventListener('change', () => setWorktreeSelection(ids, checkbox.checked));
+    pickFolders.set(checkbox, ids);
+    return checkbox;
   }
 
   function worktreePickRow(file, _source, depth) {
-    const { packet, selected } = worktreePick;
+    const { packet } = worktreePick;
     const inTree = depth !== undefined;
     const path = file.from ? `${file.from} → ${file.path}` : file.path;
     const title = `${path} · ${file.description}`;
@@ -605,12 +651,8 @@
     const checkbox = el('input');
     checkbox.type = 'checkbox';
     checkbox.dataset.pickFile = file.id;
-    checkbox.checked = selected.has(file.id);
     checkbox.setAttribute('aria-label', title);
-    checkbox.addEventListener('change', () => {
-      if (checkbox.checked) selected.add(file.id); else selected.delete(file.id);
-      updateWorktreeCount();
-    });
+    checkbox.addEventListener('change', () => setWorktreeSelection([file.id], checkbox.checked));
     label.append(checkbox);
     const icon = fileIcons.icon(file.path, false);
     if (icon) label.append(icon);
@@ -627,10 +669,11 @@
   function renderWorktreeFiles() {
     const { visible, limit } = worktreePick;
     const root = document.createDocumentFragment();
+    pickFolders.clear();
     if (visible.length) renderFileBatch(root, visible, 'worktree-pick', '', limit, () => {
       worktreePick.limit += FILE_BATCH;
       renderFiles();
-    }, worktreePickRow);
+    }, worktreePickRow, worktreeFolderCheckbox);
     else root.append(el('div', 'empty muted', t('history.noMatchingOptions')));
     const offset = files.dataset.tab === 'worktree-pick' ? files.scrollTop : 0;
     const dataset = document.activeElement?.dataset;
@@ -639,7 +682,8 @@
     files.setAttribute('role', 'group');
     files.setAttribute('aria-labelledby', pickTitle.id);
     files.scrollTop = offset;
-    for (const [property, attr] of [['pickFile', 'pick-file'], ['previewFile', 'preview-file'], ['fileFolder', 'file-folder']]) {
+    for (const [property, attr] of [['pickFile', 'pick-file'], ['pickFolder', 'pick-folder'],
+      ['previewFile', 'preview-file'], ['fileFolder', 'file-folder']]) {
       if (dataset?.[property]) files.querySelector(`[data-${attr}="${CSS.escape(dataset[property])}"]`)?.focus({ preventScroll: true });
     }
     updateWorktreeCount();
@@ -668,6 +712,7 @@
     } else {
       const { previous } = worktreePick;
       worktreePick = undefined;
+      pickFolders.clear();
       for (const key of state.directories.keys()) if (key.startsWith('worktree-pick:')) state.directories.delete(key);
       pickTitle.hidden = pickControls.hidden = pickFooter.hidden = true;
       $('file-tabs').hidden = false;
@@ -694,6 +739,10 @@
   $('worktree-pick-cancel').addEventListener('click', () => finishWorktreePick('cancel'));
   pickAccept.addEventListener('click', () => finishWorktreePick('accept'));
   pickAmend.addEventListener('click', () => finishWorktreePick('accept', true));
+  pickAll.addEventListener('click', () => {
+    if (!worktreePick) return;
+    setWorktreeSelection(sortedFiles(worktreePick.visible).map(file => file.id), pickAll.dataset.clear !== 'true');
+  });
   function searchWorktreePick() {
     if (!worktreePick) return;
     const query = pickSearch.value.trim().toLowerCase();
@@ -833,36 +882,53 @@
 
   const editDialog = $('edit-dialog');
   const editMessage = $('edit-message');
-  let editId;
+  const editSubmit = $('submit-edit');
+  const editError = $('edit-error');
+  let editPacket;
+
+  function updateEditValidity() {
+    const { value } = editMessage;
+    const max = editPacket?.singleLineBytes;
+    const invalid = max && (/[\0\r\n]/.test(value) || new TextEncoder().encode(value).byteLength > max);
+    editError.textContent = invalid ? editPacket.invalidMessage : '';
+    editError.hidden = !invalid;
+    editMessage.setAttribute('aria-invalid', String(Boolean(invalid)));
+    editSubmit.disabled = Boolean(invalid || (!max && !value.trim()));
+  }
+
   function renderEdit(packet) {
     if (!packet) {
-      editId = undefined;
+      editPacket = undefined;
       editMessage.value = '';
       if (editDialog.open) editDialog.close();
       return;
     }
-    if (editId === packet.id) return;
-    editId = packet.id;
+    if (editPacket?.id === packet.id) return;
+    editPacket = packet;
     $('edit-title').textContent = packet.title;
     $('edit-context').textContent = packet.label;
-    $('edit-warning').textContent = packet.warning;
-    $('submit-edit').textContent = packet.submit;
+    for (const [id, text] of [['edit-warning', packet.warning], ['edit-hint', packet.hint]]) {
+      $(id).textContent = text ?? '';
+      $(id).hidden = !text;
+    }
+    $('edit-message-label').textContent = packet.messageLabel;
+    editSubmit.textContent = packet.submit;
+    editMessage.required = !packet.singleLineBytes;
     editMessage.value = packet.value;
-    $('submit-edit').disabled = !editMessage.value.trim();
+    updateEditValidity();
     if (!editDialog.open) editDialog.showModal();
     editMessage.focus();
   }
 
   function finishEdit(save) {
-    if (!editId) return;
-    send('finishEdit', { id: editId, value: save ? editMessage.value : undefined });
-    renderEdit();
+    if (!editPacket) return;
+    send('finishEdit', { id: editPacket.id, value: save ? editMessage.value : undefined });
   }
 
-  $('edit-form').addEventListener('submit', event => { event.preventDefault(); if (editMessage.value.trim()) finishEdit(true); });
+  $('edit-form').addEventListener('submit', event => { event.preventDefault(); if (!editSubmit.disabled) finishEdit(true); });
   $('cancel-edit').addEventListener('click', () => finishEdit(false));
   editDialog.addEventListener('cancel', event => { event.preventDefault(); finishEdit(false); });
-  editMessage.addEventListener('input', () => { $('submit-edit').disabled = !editMessage.value.trim(); });
+  editMessage.addEventListener('input', updateEditValidity);
 
   function clearFileSelection(source) {
     state.selectedFiles[source].clear();

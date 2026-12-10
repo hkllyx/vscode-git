@@ -620,10 +620,14 @@ button.file-row.selected { background: var(--vscode-list-inactiveSelectionBackgr
 .choice-option[aria-selected='true'] .muted { color: inherit; }
 
 .worktree-pick-controls { display: grid; gap: 4px; padding: 4px 8px; }
+.worktree-pick-search-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px; }
+.worktree-pick-search-row button { white-space: nowrap; }
 .worktree-pick-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 5px; padding: 5px 7px; border-top: 1px solid var(--border); }
 #worktree-pick-count { margin-inline-end: auto; }
 .worktree-pick-label { display: flex; flex: 1; align-items: center; gap: 6px; min-width: 0; cursor: pointer; }
-.worktree-pick-label input { flex: none; margin: 0; accent-color: var(--vscode-button-background); }
+.worktree-pick-label input, .worktree-pick-folder-checkbox { flex: none; margin: 0; accent-color: var(--vscode-button-background); }
+.worktree-pick-folder-checkbox { margin-inline-end: 6px; cursor: pointer; }
+.worktree-pick-folder-checkbox:disabled { cursor: default; }
 .worktree-pick-status { margin-inline-start: auto; max-width: 40%; }
 .worktree-pick-preview { flex: none; padding: 0 3px; }
 .worktree-pick-row:hover { background: var(--vscode-list-hoverBackground); }

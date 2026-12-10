@@ -665,8 +665,7 @@ class WorkbenchActions {
       if (!await this.confirm(repo, t('action.worktreeRollbackConfirm'), [t('action.worktreeRollbackPolicy'), '', ...shown],
         t('action.worktreeRollbackButton'))) return;
     } else {
-      message = await vscode.window.showInputBox({ title: `${title} · ${repo.name}`, prompt: t('action.worktreeStashMessage'), ignoreFocusOut: true,
-        validateInput: value => /[\0\r\n]/.test(value) || Buffer.byteLength(value) > 4096 ? t('action.worktreeStashMessageInvalid') : undefined });
+      message = await this.history.askStashMessage(repo, head, plan.base);
       if (message === undefined) return;
     }
     guard();

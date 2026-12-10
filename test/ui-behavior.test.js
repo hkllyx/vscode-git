@@ -61,6 +61,7 @@ async function workbench(local, window, { textDocuments = [], executed = [], ava
       commitCommand(kind, { rows, guard = noop }) { return this.ui.historyCommit(kind, repo, repo.snapshot.head, rows, guard); }
       worktreeCommand(kind, { guard = noop } = {}) { return this.ui.localChanges(kind, repo, repo.snapshot.head, guard); }
       askCommitMessage(...args) { return window.askCommitMessage(...args); }
+      askStashMessage(...args) { return window.askStashMessage(...args); }
       askPanelSelection(packet, submit) { return submit(window.panelSelection?.(packet)); }
     } },
     './panel/historyDocuments': { HistoryDocuments: class {} }, './views/editorActions': { EditorActions: class {} }
@@ -804,7 +805,7 @@ test('Uncommitted Changes picks specific files, prompts once for Rollback, and u
   await local.write('picked.txt', 'chosen');
   await local.write('keep.txt', 'keep');
   await local.write('new.txt', 'stash this');
-  let approveRollback = false, mode, selected = 'picked.txt', confirmations = 0;
+  let approveRollback = false, mode, selected = 'picked.txt', confirmations = 0, stashMessage;
   const action = await workbench(local, {
     showQuickPick: () => assert.fail('Worktree operations should stay in the Git panel'),
     panelSelection: packet => {
@@ -827,7 +828,14 @@ test('Uncommitted Changes picks specific files, prompts once for Rollback, and u
       mode = requested;
       return 'updated message';
     },
-    showInputBox: () => '', showInformationMessage: () => {}, showErrorMessage: value => assert.fail(value)
+    askStashMessage: (repo, branch, oid) => {
+      assert.equal(repo.name, 'worktree-menu');
+      assert.equal(branch.ref, 'refs/heads/main');
+      assert.equal(oid, head);
+      return stashMessage;
+    },
+    showInputBox: () => assert.fail('Stash should use the Git panel message form'),
+    showInformationMessage: () => {}, showErrorMessage: value => assert.fail(value)
   });
   await action('rollbackWorktree');
   assert.equal(await local.read('picked.txt'), 'chosen');
@@ -836,6 +844,10 @@ test('Uncommitted Changes picks specific files, prompts once for Rollback, and u
   assert.equal(await local.read('picked.txt'), 'base');
   assert.equal(await local.read('keep.txt'), 'keep');
   selected = 'new.txt';
+  await action('stashWorktree');
+  assert.equal(await local.read('new.txt'), 'stash this');
+  assert.equal((await local.git('stash', 'list')).trim(), '');
+  stashMessage = '';
   await action('stashWorktree');
   assert.match(await local.git('stash', 'list'), /Selected local changes/);
   await assert.rejects(local.read('new.txt'), { code: 'ENOENT' });
@@ -917,6 +929,38 @@ test('panel selections reject stale and malformed responses and cancel in-flight
   assert.equal(await second, undefined);
   await send(secondId, 'accept', { ids: ['0'], amend: false });
   assert.equal(controller.panelSelection, undefined);
+  controller.dispose();
+});
+
+test('the Stash Webview form accepts blank descriptions and rejects invalid or stale submissions', async () => {
+  const vscode = { workspace: { isTrusted: true } };
+  const { GraphController } = loadWithMocks(require.resolve('../src/panel/graphController'), { vscode });
+  const controller = new GraphController({}, { onChange: () => ({ dispose() {} }) }, {}, {});
+  controller.ready = true;
+  controller.view = { visible: true, webview: { postMessage() {} } };
+  const repo = controller.repo = { id: 'repo', name: 'test-repo' };
+  const ask = () => controller.askStashMessage(repo, { ref: 'refs/heads/main' }, 'a'.repeat(40));
+  const send = (id, value, repoId = repo.id) => controller.onMessage({ type: 'finishEdit', generation: controller.generation, repoId, id, value });
+  const first = ask();
+  const { id, singleLineBytes, label } = controller.editPrompt.packet;
+  assert.equal(singleLineBytes, 4096);
+  assert.match(label, /test-repo.*main/);
+  for (const value of ['one\ntwo', 'one\rtwo', 'a\0b', '界'.repeat(1366), null]) await send(id, value);
+  await send(id, '', 'stale-repo');
+  await send('stale-id', '');
+  assert.equal(controller.editPrompt.packet.id, id);
+  await send(id, '');
+  assert.equal(await first, '');
+  const second = ask();
+  const secondId = controller.editPrompt.packet.id;
+  await send(secondId, undefined);
+  assert.equal(await second, undefined);
+  const third = ask();
+  const thirdId = controller.editPrompt.packet.id;
+  controller.pause();
+  await send(thirdId, 'too late');
+  assert.equal(await third, undefined);
+  assert.equal(controller.editPrompt, undefined);
   controller.dispose();
 });
 

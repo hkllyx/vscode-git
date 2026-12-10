@@ -971,13 +971,26 @@ class GraphController {
     }
   }
 
+  askStashMessage(repo, head, oid) {
+    return this.askMessage(repo, head, oid, '', {
+      title: t('command.stashWorktree'), submit: t('history.worktreeStashButton'),
+      messageLabel: t('history.worktreeStashLabel'), hint: t('action.worktreeStashMessage'),
+      invalidMessage: t('action.worktreeStashMessageInvalid'), singleLineBytes: 4096
+    });
+  }
+
   askCommitMessage(repo, head, oid, value, mode = 'edit') {
-    this.finishEdit();
     const text = mode === 'commit' ? { title: t('history.worktreeCommitButton'), submit: t('history.worktreeCommitButton'),
       warning: t('history.worktreeCommitPolicy') } : mode === 'amend' ? { title: t('history.worktreeAmendButton'),
       submit: t('history.worktreeAmendButton'), warning: t('history.worktreeAmendPolicy') } :
       { title: t('history.editTitle'), submit: t('history.rewriteCommit'), warning: t('history.editWarning') };
-    const packet = { id: randomBytes(16).toString('hex'), value, ...text, label: t('history.editContext', {
+    return this.askMessage(repo, head, oid, value, { ...text, messageLabel: t('history.editMessage') });
+  }
+
+  askMessage(repo, head, oid, value, fields) {
+    if (!this.visible || repo !== this.repo) return Promise.resolve();
+    this.finishEdit();
+    const packet = { id: randomBytes(16).toString('hex'), value, ...fields, label: t('history.editContext', {
       repo: repo.name, branch: head.ref.slice(HEADS.length), oid: shortOid(oid)
     }) };
     return new Promise(resolve => {
@@ -1066,8 +1079,14 @@ class GraphController {
       }
       case 'probeFileMenu': return this.probeFileMenu(message.source, message.token);
       case 'finishEdit': {
-        if (!this.editPrompt || message.id !== this.editPrompt.packet.id) return;
-        this.finishEdit(typeof message.value === 'string' ? message.value : undefined);
+        const prompt = this.editPrompt;
+        if (!prompt || message.id !== prompt.packet.id) return;
+        const { value } = message;
+        if (value === undefined) this.finishEdit();
+        else if (vscode.workspace.isTrusted && typeof value === 'string') {
+          const max = prompt.packet.singleLineBytes;
+          if (max ? !/[\0\r\n]/.test(value) && Buffer.byteLength(value) <= max : value.trim()) this.finishEdit(value);
+        }
         return;
       }
       case 'openDiff': return this.openDiff(message.token);
@@ -1180,8 +1199,11 @@ class GraphController {
       </div>
       <div id="worktree-pick-controls" class="worktree-pick-controls" hidden>
         <div id="worktree-pick-context" class="muted ellipsis"></div>
-        <input id="worktree-pick-search" type="search" autocomplete="off" spellcheck="false"
-          placeholder="${htmlText('history.searchChangedFiles')}" aria-label="${htmlText('history.searchChangedFiles')}">
+        <div class="worktree-pick-search-row">
+          <input id="worktree-pick-search" type="search" autocomplete="off" spellcheck="false"
+            placeholder="${htmlText('history.searchChangedFiles')}" aria-label="${htmlText('history.searchChangedFiles')}">
+          <button id="worktree-pick-all" class="control" type="button"></button>
+        </div>
         <div id="worktree-pick-hint" class="muted"></div>
       </div>
       <div id="files" class="scroll files" role="tabpanel" tabindex="-1" data-patch-limit="${MAX_PATCH_FILES}" aria-labelledby="commit-tab"></div>
@@ -1211,9 +1233,11 @@ class GraphController {
   <form id="edit-form">
     <h2 id="edit-title">${htmlText('history.editTitle')}</h2>
     <p id="edit-context" class="muted"></p>
-    <p id="edit-warning" class="edit-warning">${htmlText('history.editWarning')}</p>
-    <label for="edit-message">${htmlText('history.editMessage')}</label>
-    <textarea id="edit-message" rows="6" maxlength="131072" required></textarea>
+    <p id="edit-warning" class="edit-warning" hidden></p>
+    <label id="edit-message-label" for="edit-message"></label>
+    <textarea id="edit-message" rows="6" maxlength="131072" aria-describedby="edit-hint edit-error"></textarea>
+    <p id="edit-hint" class="muted" hidden></p>
+    <p id="edit-error" class="edit-warning" role="status" hidden></p>
     <div class="edit-actions">
       <button id="cancel-edit" class="control" type="button">${htmlText('history.cancel')}</button>
       <button id="submit-edit" class="control primary" type="submit">${htmlText('history.rewriteCommit')}</button>
