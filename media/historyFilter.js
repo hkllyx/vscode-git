@@ -159,14 +159,19 @@
       text.setAttribute('aria-expanded', String(!list.hidden));
     }
 
+    function clearFilter() {
+      clearFields();
+      publish(null);
+    }
     const focusField = () => (type.value === 'time' ? dateTrigger : text).focus();
     toggle.addEventListener('click', () => {
       open = !open;
+      if (!open) clearFilter();
       render({ ready: !toggle.disabled, comparing: toggle.hidden, filter: applied });
       if (open) { showLog(); focusField(); }
     });
-    type.addEventListener('change', () => { clearFields(); renderType(); publish(null); });
-    clear.addEventListener('click', () => { clearFields(); publish(null); focusField(); });
+    type.addEventListener('change', () => { clearFilter(); renderType(); });
+    clear.addEventListener('click', () => { clearFilter(); focusField(); });
     const changeText = () => {
       renderClear();
       if (type.value === 'path') { invalid(); queryPaths(); }
