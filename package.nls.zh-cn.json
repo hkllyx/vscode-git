@@ -338,6 +338,7 @@
   "history.pickRange": "选择历史范围",
   "history.allBranches": "全部分支",
   "history.allBranchesDescription": "本地和远程跟踪分支，以及 HEAD",
+  "history.followHead": "跟随当前分支",
   "history.selectionHint": "Ctrl/Cmd 单击增减选中项，Shift 单击选择一段，Ctrl/Cmd+A 全选已加载的提交，Esc 取消选择。",
   "history.swap": "交换",
   "history.exitCompare": "退出对比",

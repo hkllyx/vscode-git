@@ -338,6 +338,7 @@
   "history.pickRange": "Select History Range",
   "history.allBranches": "All Branches",
   "history.allBranchesDescription": "Local branches, remote-tracking branches, and HEAD",
+  "history.followHead": "Follow the checked-out branch",
   "history.selectionHint": "Ctrl/Cmd-click to toggle, Shift-click to select a range, Ctrl/Cmd+A to select loaded commits, Esc to clear.",
   "history.swap": "Swap",
   "history.exitCompare": "Exit Comparison",

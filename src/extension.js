@@ -126,7 +126,7 @@ class WorkbenchActions {
     const title = t('repo.pickGit');
     const active = items.findIndex(item => item.id === this.registry.active?.id);
     const selected = inPanel ? await this.pickPanel('repository', title, items.map(item => ({ ...item, icon: 'repo' })),
-      { active, marked: active, search: items.length > 5 }) :
+      { active, search: items.length > 5 }) :
       await vscode.window.showQuickPick(items, { title, matchOnDetail: true });
     if (selected) await this.registry.select(selected.id);
     return selected ? this.registry.active : undefined;
@@ -160,8 +160,8 @@ class WorkbenchActions {
     await vscode.commands.executeCommand('setContext', 'git-branch.tagsVisible', this.registry.showTags);
   }
 
-  async pickPanel(anchor, title, items, { active, marked, search = true }) {
-    const packet = { kind: 'choice', anchor, title, active, marked, search, items: items.map(({ label, description, detail, icon, separator, disabled }) =>
+  async pickPanel(anchor, title, items, { active, search = true }) {
+    const packet = { kind: 'choice', anchor, title, active, search, items: items.map(({ label, description, detail, icon, separator, disabled }) =>
       ({ label, description, detail, icon, separator, disabled })) };
     return this.history.askPanelSelection(packet, index => {
       const item = Number.isInteger(index) && items[index];
@@ -179,7 +179,7 @@ class WorkbenchActions {
     const description = (ref, oid) => side ? (ref === current ? badge(side)
       : ref === exclude ? badge(side === 'left' ? 'right' : 'left') : undefined) : range ? undefined : shortOid(oid);
     if (range) {
-      if (head.oid) items.push({ ref: 'HEAD', label: 'HEAD' });
+      if (head.oid) items.push({ ref: 'HEAD', label: 'HEAD', description: head.ref ? t('history.followHead') : undefined });
       items.push({ ref: ALL, label: t('history.allBranches'), description: t('history.allBranchesDescription') });
     }
     if (side && head.oid) {
@@ -195,7 +195,7 @@ class WorkbenchActions {
       })));
     }
     const available = item => item.ref && item.ref !== exclude;
-    const preferred = range === 'HEAD' ? head.ref || 'HEAD' : range || current || head.ref;
+    const preferred = range || current || head.ref;
     const active = items.find(item => available(item) && item.ref === preferred) ??
       items.find(item => available(item) && item.ref !== WORKTREE) ?? items.find(available);
     if (!active) throw new BranchError(t('branch.noAvailable'));
@@ -203,9 +203,8 @@ class WorkbenchActions {
       const cancel = () => this.history.cancelPanelSelection(anchor);
       signal?.addEventListener('abort', cancel, { once: true });
       try {
-        const marked = items.findIndex(item => (range || current) && item.ref === (range || current));
         const selected = await this.pickPanel(anchor, title, items.map(item => ({ ...item, disabled: !available(item) })),
-          { active: items.indexOf(active), marked });
+          { active: items.indexOf(active) });
         if (!selected || signal?.aborted) return;
         guard();
         return selected.ref;

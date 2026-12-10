@@ -844,6 +844,7 @@ test('panel repository, range, and branch context pickers share grouped choices 
     panelSelection: packet => {
       seen.push(packet.anchor);
       assert.equal(packet.kind, 'choice');
+      assert.equal(Object.hasOwn(packet, 'marked'), false);
       if (packet.anchor === 'repository') {
         assert.equal(packet.search, false);
         assert.equal(packet.items[packet.active].label, 'panel-ref-picker');
@@ -851,7 +852,9 @@ test('panel repository, range, and branch context pickers share grouped choices 
       }
       if (packet.anchor === 'range') {
         assert.deepEqual(packet.items.filter(item => item.separator).map(item => item.label), ['Local', 'Tags']);
-        assert.equal(packet.items[packet.active].label, 'main');
+        assert.equal(packet.items[packet.active].label, 'HEAD');
+        assert.equal(packet.items[packet.active].description, 'Follow the checked-out branch');
+        assert.equal(packet.items.find(item => item.label === 'main').icon, 'star-full');
         return packet.items.findIndex(item => item.label === 'v1');
       }
       assert.equal(packet.items.find(item => item.label === 'topic').disabled, true);

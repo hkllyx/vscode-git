@@ -338,6 +338,7 @@
   "history.pickRange": "選擇歷程記錄範圍",
   "history.allBranches": "所有分支",
   "history.allBranchesDescription": "本機分支、遠端追蹤分支和 HEAD",
+  "history.followHead": "跟隨目前分支",
   "history.selectionHint": "Ctrl/Cmd 按一下以增減選取，Shift 按一下以選取範圍，Ctrl/Cmd+A 全選已載入的提交，Esc 取消選取。",
   "history.swap": "交換",
   "history.exitCompare": "結束比較",

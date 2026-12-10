@@ -525,7 +525,7 @@ button.file-row.selected { background: var(--vscode-list-inactiveSelectionBackgr
 }
 .choice-text { display: flex; flex-direction: column; }
 .choice-description { justify-self: end; max-width: 100%; }
-.choice-option .codicon, .choice-marker { flex: none; }
+.choice-option .codicon { flex: none; }
 .choice-option[aria-selected='true'] .muted { color: inherit; }
 
 .worktree-pick-controls { display: grid; gap: 4px; padding: 4px 8px; }

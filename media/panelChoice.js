@@ -78,12 +78,6 @@
         content.append(text);
         if (description) content.append(el('span', 'choice-description ellipsis muted', description));
         row.append(content);
-        if (index === packet.marked) {
-          row.setAttribute('aria-current', 'true');
-          const marker = el('span', 'choice-marker', '✓');
-          marker.setAttribute('aria-hidden', 'true');
-          row.append(marker);
-        }
         if (disabled) row.setAttribute('aria-disabled', 'true');
         else {
           rows.set(index, row);
