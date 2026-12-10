@@ -451,25 +451,41 @@ test('Branches switches repositories from the inline action only when multiple r
   assert.equal(history.branches.packet().hasChoices, false);
 });
 
-test('remote checkout reports same-name conflicts without prompting and directly uses the derived local name', async t => {
+test('remote checkout prompts only for same-name branches and only overwrites after confirmation', async t => {
   const f = await fixture(t);
   const { local, seed, initial } = await f.remotePair();
-  await seed.git('push', 'origin', 'HEAD:refs/heads/feature/remote');
+  const ref = 'refs/remotes/origin/feature/remote';
+  const localTip = await local.commit('local advance');
+  await local.git('branch', 'feature/remote', localTip);
+  for (const name of ['feature/remote', 'new']) await seed.git('push', 'origin', `HEAD:refs/heads/${name}`);
   await local.git('fetch', '--no-tags', 'origin');
   const warnings = [];
+  let approved = false;
   const action = await workbench(local, {
     createInputBox: () => assert.fail('remote checkout must not ask for a local name'),
-    showWarningMessage: (...args) => { warnings.push(args); return args[2]; },
+    showWarningMessage: (...args) => { warnings.push(args); return approved ? args[2] : undefined; },
     showInformationMessage: () => {}
   });
-  await action('checkoutRemote', 'refs/remotes/origin/main');
-  assert.deepEqual(warnings, [['VS Code Git: Local branch main already exists.']]);
-  assert.equal((await local.reads.head()).ref, 'refs/heads/main');
-  await action('checkoutRemote', 'refs/remotes/origin/feature/remote');
-  assert.equal(warnings.length, 1);
+  await action('checkoutRemote', ref);
+  const [[title, options, button]] = warnings;
+  assert.match(title, /Local branch feature\/remote already exists/);
+  assert.equal(options.modal, true);
+  assert.match(options.detail, /Local-only commits/);
+  assert.equal(button, 'Overwrite and Checkout');
+  assert.equal(await local.reads.resolveCommit('refs/heads/feature/remote'), localTip);
+  assert.deepEqual(await local.reads.head(), { ref: 'refs/heads/main', oid: localTip });
+
+  approved = true;
+  await action('checkoutRemote', ref);
+  assert.equal(warnings.length, 2);
   const [tip] = await local.reads.refs({ ref: 'refs/heads/feature/remote' });
-  assert.equal(tip.upstream.tracking, 'refs/remotes/origin/feature/remote');
+  assert.equal(tip.upstream.tracking, ref);
   assert.deepEqual(await local.reads.head(), { ref: 'refs/heads/feature/remote', oid: initial });
+  assert.equal(await local.reads.resolveCommit('refs/heads/main'), localTip);
+
+  await action('checkoutRemote', 'refs/remotes/origin/new');
+  assert.equal(warnings.length, 2);
+  assert.deepEqual(await local.reads.head(), { ref: 'refs/heads/new', oid: initial });
 });
 
 test('single-remote push needs no prompts, keeps the configured target and tracks a new same-name branch', async t => {

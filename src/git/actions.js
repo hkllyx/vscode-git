@@ -21,6 +21,7 @@ const branchName = ref => ref.slice(HEADS.length);
 const localRef = name => HEADS + name;
 const localNameFor = (tip, { remote }) => tip.name.startsWith(`${remote}/`) ? tip.name.slice(remote.length + 1) : tip.name;
 const WRITE = { write: true };
+const SWITCH = ['-c', 'submodule.recurse=false', 'switch', '--no-guess', '--no-overwrite-ignore', '--no-recurse-submodules'];
 const NETWORK = { write: true, timeout: 120_000 };
 const FETCH = ['fetch', '--atomic', '--no-all', '--no-update-head-ok', '--no-tags', '--no-prune', '--no-prune-tags',
   '--no-recurse-submodules', '--no-write-fetch-head', '--no-write-commit-graph', '--no-auto-maintenance', '--refmap='];
@@ -141,7 +142,11 @@ class GitActions {
   }
 
   async switchBranch(name, oid) {
-    await this.client.text(['-c', 'submodule.recurse=false', 'switch', '--no-guess', '--no-overwrite-ignore', '--no-recurse-submodules', '--', name], WRITE);
+    await this.client.text([...SWITCH, '--', name], WRITE);
+    await this.verifyCheckoutHead(name, oid);
+  }
+
+  async verifyCheckoutHead(name, oid) {
     const head = await this.reads.head();
     if (!sameHead(head, { ref: localRef(name), oid })) throw changed('git.changedCheckoutHead');
   }
@@ -320,8 +325,10 @@ class GitActions {
     const { tip, upstream } = await this.remoteBranch(ref);
     // Keep the displayed name except for the exact, configured remote prefix.
     const name = localNameFor(tip, upstream);
-    await this.assertFree(name);
-    return { tip, upstream, name, work: await this.working() };
+    await this.validateName(name);
+    const [existing] = await this.reads.refs({ ref: localRef(name) });
+    if (!existing) await this.assertFreeRef(HEADS, name, 'git.branchExists', 'git.branchConflict');
+    return { tip, upstream, name, existing, work: await this.working() };
   }
 
   async prepareCheckout(ref) {
@@ -335,7 +342,7 @@ class GitActions {
     await this.client.text(['branch', `--set-upstream-to=${tracking}`, '--', name], WRITE);
   }
 
-  async checkout(plan, checkEditors) {
+  async checkout(plan, checkEditors, { overwrite = false } = {}) {
     await this.verifyTip(plan.tip);
     await this.verifyWork(plan.work);
     const affected = plan.work.head.oid ? await this.reads.changedPaths(plan.work.head.oid, plan.tip.oid) : undefined;
@@ -345,6 +352,10 @@ class GitActions {
       return { message: t('git.checkedOut', { name: plan.name }) };
     }
     if (!sameUpstream(plan.upstream, await this.mappingFor(plan.tip.ref))) throw changed('git.changedRemoteMapping');
+    if (plan.existing) {
+      if (!overwrite) throw new BranchError(t('git.branchExists', { name: plan.name }));
+      return this.#overwriteRemoteCheckout(plan, checkEditors, affected);
+    }
     await this.assertFree(plan.name);
     await this.makeBranch(plan.name, plan.tip.oid);
     let trackingSet = false;
@@ -360,6 +371,23 @@ class GitActions {
       const message = t(trackingSet ? 'git.remoteCheckoutTrackedPartial' : 'git.remoteCheckoutPartial', { name: plan.name, detail: errorText(error) });
       return { warning: true, message };
     }
+  }
+
+  async #overwriteRemoteCheckout({ tip, upstream, name, existing, work }, checkEditors, affected) {
+    await this.verifyWork(work);
+    await this.assertBranchEditable(existing, true);
+    await this.verifyTip(tip);
+    await this.verifyTip(existing);
+    checkEditors?.(affected);
+    // Reset the branch only if Git can switch safely. Do not force the checkout of files.
+    await this.client.text([...SWITCH, '--no-track', '-C', name, '--', tip.oid], WRITE);
+    await this.verifyCheckoutHead(name, tip.oid);
+    try {
+      await this.settingUpstream(name, upstream.tracking);
+    } catch (error) {
+      return { warning: true, message: t('git.remoteOverwritePartial', { name, detail: errorText(error) }) };
+    }
+    return { message: t('git.checkedOutTracking', { name, remote: tip.name }) };
   }
 
   async #worktreeBranches() {

@@ -375,7 +375,18 @@ class WorkbenchActions {
 
   async runCheckout(repo, plan) {
     if (plan.already) { void vscode.window.showInformationMessage(t('action.alreadyCheckedOut', { name: plan.name })); return; }
-    await this.run(repo, t('action.checkingOut', { name: plan.name }), git => git.checkout(plan, affected => this.checkEditors(repo, affected)));
+    let overwrite = false;
+    if (plan.existing) {
+      const { existing, tip } = plan;
+      overwrite = await this.confirm(repo, t('action.checkoutOverwriteConfirm', { name: existing.name }), [
+        t('action.checkoutTargetLabel', { name: existing.name, oid: shortOid(existing.oid) }),
+        t('action.checkoutOverwriteSource', { name: tip.name, oid: shortOid(tip.oid) }),
+        t('action.checkoutOverwritePolicy')
+      ], t('action.checkoutOverwriteButton'));
+      if (!overwrite) return;
+    }
+    await this.run(repo, t('action.checkingOut', { name: plan.name }),
+      git => git.checkout(plan, affected => this.checkEditors(repo, affected), { overwrite }));
   }
 
   async checkout(node) {

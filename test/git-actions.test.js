@@ -152,7 +152,7 @@ test('local checkout preserves safe edits and refuses tracked, untracked, ignore
   assert.equal((await local.reads.head()).ref, localRef('other'));
 });
 
-test('remote checkout strips only the configured remote prefix and rejects local collisions before and after confirmation', async t => {
+test('remote checkout strips only the configured remote prefix and never overwrites without approval', async t => {
   const f = await fixture(t);
   const { local, seed, initial } = await f.remotePair();
   const remote = 'review/team';
@@ -163,8 +163,9 @@ test('remote checkout strips only the configured remote prefix and rejects local
   await local.git('remote', 'rename', 'origin', remote);
   await local.git('fetch', '--no-tags', remote);
   const { actions } = local;
-  // main already tracks this very remote. Selecting the remote entry still fails.
-  await assert.rejects(actions.prepareRemoteCheckout(remoteRef(`${remote}/main`)), /Local branch main already exists/);
+  const main = await actions.prepareRemoteCheckout(remoteRef(`${remote}/main`));
+  assert.equal(main.existing.ref, localRef('main'));
+  await assert.rejects(actions.checkout(main), /Local branch main already exists/);
   await local.git('branch', 'feature');
   await assert.rejects(actions.prepareRemoteCheckout(tracking), /ref path conflict with local branch feature/);
   await local.git('branch', '-d', 'feature');
@@ -184,7 +185,49 @@ test('remote checkout strips only the configured remote prefix and rejects local
   assert.equal((await actions.checkout(await actions.prepareRemoteCheckout(tracking))).warning, undefined);
   assert.deepEqual(await local.reads.head(), { ref: source, oid: initial });
   assert.deepEqual(await upstream(local, name), plan.upstream);
-  await assert.rejects(actions.prepareRemoteCheckout(tracking), /already exists/);
+  assert.equal((await actions.prepareRemoteCheckout(tracking)).existing.oid, initial);
+});
+
+test('remote checkout overwrite preserves dirty files, refuses a stale target, and can reset the current branch', async t => {
+  const f = await fixture(t);
+  const { local, seed, remote } = await f.remotePair();
+  const old = await local.commit('local advance', { 'common.txt': 'local commit\n' });
+  const next = await seed.commit('remote advance', { 'common.txt': 'remote commit\n' });
+  await seed.git('push', 'origin', 'main');
+  await local.git('fetch', 'origin');
+  const ref = remoteRef('origin/main');
+  const { actions } = local;
+  const confirm = { overwrite: true };
+  const stale = await actions.prepareRemoteCheckout(ref);
+  const newer = await local.commit('advance after prompt');
+  await assert.rejects(actions.checkout(stale, undefined, confirm), /confirm again/);
+  assert.equal(await branchTip(local), newer);
+
+  await local.write('common.txt', 'unsaved worktree edit\n');
+  const blocked = await actions.prepareRemoteCheckout(ref);
+  await assert.rejects(actions.checkout(blocked, undefined, confirm), /local changes.*overwritten/is);
+  assert.equal(await branchTip(local), newer);
+  assert.equal(await local.read('common.txt'), 'unsaved worktree edit\n');
+  await local.write('common.txt', 'local commit\n');
+  await local.write('keep.txt', 'untracked work\n');
+  const plan = await actions.prepareRemoteCheckout(ref);
+  assert.equal((await actions.checkout(plan, undefined, confirm)).warning, undefined);
+  assert.deepEqual(await local.reads.head(), { ref: localRef('main'), oid: next });
+  assert.equal(await local.read('keep.txt'), 'untracked work\n');
+  assert.equal(await branchTip(remote), next);
+  assert.equal((await upstream(local)).tracking, ref);
+  assert.match(await local.git('reflog', 'show', '--format=%H', 'main'), new RegExp(old));
+});
+
+test('remote checkout overwrite refuses a same-named branch in another worktree', async t => {
+  const f = await fixture(t);
+  const { local, initial } = await f.remotePair();
+  await local.git('switch', '-c', 'other');
+  await local.git('worktree', 'add', path.join(f.root, 'checkout-occupied'), 'main');
+  const plan = await local.actions.prepareRemoteCheckout(remoteRef('origin/main'));
+  await assert.rejects(local.actions.checkout(plan, undefined, { overwrite: true }), /another worktree/);
+  assert.equal(await branchTip(local), initial);
+  assert.equal((await local.reads.head()).ref, localRef('other'));
 });
 
 test('remote checkout preserves the displayed suffix for custom mappings and refuses ambiguous tracking', async t => {
