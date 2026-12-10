@@ -270,7 +270,7 @@ button.control.range:enabled:hover {
 .commit-message, .filter-message { grid-column: message; }
 .author, .filter-author { grid-column: author; }
 .date, .filter-date { grid-column: date; }
-.commit-message { display: flex; align-items: center; gap: .28em; padding-inline-start: .28em; min-width: 0; overflow: hidden; }
+.commit-message { display: flex; align-items: center; gap: 5px; padding-inline-start: .28em; min-width: 0; overflow: hidden; }
 .date, .author { opacity: .85; }
 .merge-row :is(.subject, .author, .date) { opacity: .76; }
 .date { padding-inline-start: 1ch; }
@@ -373,7 +373,8 @@ button.control.range:enabled:hover {
   padding-inline-start: calc(8px + var(--tree-depth) * var(--tree-indent));
   gap: 0;
 }
-.tree-file .file-icon-slot, .tree-folder > summary .file-icon-slot { margin-inline-end: 6px; }
+.tree-file > .file-icon-slot, .tree-folder > summary > .file-icon-slot { margin-inline-end: 6px; }
+.tree-file > :is(.submodule, .file-warning, .worktree-pick-preview) { margin-inline-start: 6px; }
 .tree-file::before { content: ''; flex: 0 0 16px; }
 .align-tree-icons .tree-file::before, .hide-tree-arrows .tree-file::before { display: none; }
 .hide-tree-arrows .tree-folder > summary > .tree-arrow { display: none; }
