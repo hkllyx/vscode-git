@@ -10,7 +10,7 @@ const { GraphLayout } = require('../graph/layout');
 const { BranchView } = require('./branchView');
 const { readFileIconTheme } = require('./fileIconTheme');
 const { HEADS, sameHead } = require('../git/refs');
-const { MAX_SELECTION, WORKTREE, HistorySelection, historyTarget, resolveComparisonEndpoint, comparisonRef, combineChanges, mapWithLimit } = require('./historyState');
+const { ALL, MAX_SELECTION, WORKTREE, HistorySelection, historyTarget, resolveComparisonEndpoint, comparisonRef, combineChanges, mapWithLimit } = require('./historyState');
 const { selectedFileKeys, restoreFileKeys } = require('./fileSelection');
 const { editableFileSide, repositoryVersion, canApply, MAX_PATCH_FILES } = require('../git/selectedChanges');
 const { regularMode, safeWorktreeFile } = require('../git/worktreePaths');
@@ -277,6 +277,21 @@ class GraphController {
     this.reset();
   }
 
+  async suggestHistoryPaths({ id, query }) {
+    if (!this.canRead || this.comparison || this.endpointPick || !Number.isSafeInteger(id)) return;
+    this.cancel('historyPaths');
+    const oid = this.target?.range === ALL ? this.repo.snapshot.head.oid : this.target?.tips?.[0];
+    if (!oid || typeof query !== 'string' || !query.trim() || query.length > 4096) return;
+    const request = this.start('historyPaths');
+    let paths = [];
+    try { paths = await this.repo.reads.historyPathSuggestions(oid, query, { signal: request.signal }); }
+    catch { /* Suggestions are optional; typed historical paths remain usable. */ }
+    if (this.active('historyPaths', request)) {
+      this.requests.delete('historyPaths');
+      this.send('historyPaths', { id, paths });
+    }
+  }
+
   toggleComparisonGroup(side) {
     if (!this.comparison || (side !== 'left' && side !== 'right') || this.comparePacket?.counts?.[side] === 0) return;
     if (this.collapsedGroups.delete(side)) {
@@ -451,8 +466,8 @@ class GraphController {
   async readWorktreeRow(repo, oid, version, side) {
     if (!oid) return;
     const subject = t('history.workingTreeCommit');
-    const { message, author, date } = (!side && this.filter) || {};
-    if (author || date || (message && !subject.toLowerCase().includes(message.toLowerCase()))) return;
+    const filter = !side && this.filter;
+    if (filter && (filter.type !== 'message' || !subject.toLowerCase().includes(filter.value.toLowerCase()))) return;
     const changes = await this.worktreeChanges(repo, oid, version);
     // The virtual node attaches to the pinned HEAD, not to an arbitrary visible commit.
     if (changes.length) return { oid: `worktree:${oid}`, baseOid: oid, worktree: true, parents: [oid], side, subject };
@@ -1011,6 +1026,7 @@ class GraphController {
         return;
       }
       case 'setFilter': return this.setFilter(message.filter);
+      case 'historyPaths': return this.suggestHistoryPaths(message);
       case 'toggleComparisonGroup': return this.toggleComparisonGroup(message.side);
       case 'loadMore': return this.loadPage();
       case 'selectAllCommits':
@@ -1111,13 +1127,27 @@ class GraphController {
   </div>
 </header>
 <div id="notices" class="notices" role="status" hidden></div>
-    <div id="commit-filters" class="commit-filters commit-grid" role="search" aria-label="${htmlText('history.filterCommits')}" hidden>
-      ${[
-        ['message', 'history.filterMessage'], ['author', 'history.author'], ['date', 'history.columnDate']
-      ].map(([field, key]) => `<input id="filter-${field}" class="control filter-input filter-${field}" type="search" maxlength="512"
-        spellcheck="false" autocomplete="off" placeholder="${htmlText(key)}" aria-label="${htmlText(key)}"
-        title="${htmlText(field === 'date' ? 'history.filterDateHint' : key)}"${field === 'date' ? ' aria-describedby="filter-date-hint"' : ''}>`).join('\n')}
-      <span id="filter-date-hint" hidden>${htmlText('history.filterDateHint')}</span>
+    <div id="commit-filters" class="commit-filters" role="search" aria-label="${htmlText('history.filterCommits')}" hidden>
+      <select id="filter-type" class="control filter-input" aria-label="${htmlText('history.filterType')}">
+        ${[['message', 'history.filterMessage'], ['author', 'history.author'], ['time', 'history.columnDate'],
+          ['path', 'history.filterPath'], ['sha', 'history.filterSha']].map(([value, key]) =>
+          `<option value="${value}">${htmlText(key)}</option>`).join('')}
+      </select>
+      <div id="filter-text-group" class="filter-text-group">
+        <input id="filter-text" class="control filter-input" type="text" maxlength="512" spellcheck="false" autocomplete="off" aria-describedby="filter-error">
+        <div id="filter-paths" class="filter-paths" role="listbox" aria-label="${htmlText('history.filterPath')}" hidden></div>
+      </div>
+      <div id="filter-time" class="filter-time" hidden>
+        <select id="filter-preset" class="control filter-input" aria-label="${htmlText('history.filterPreset')}">
+          ${[[0, 'history.filterCustom'], [1, 'history.filterToday'], [3, 'history.filterDays3'],
+            [7, 'history.filterDays7'], [30, 'history.filterDays30']].map(([value, key]) =>
+            `<option value="${value}">${htmlText(key)}</option>`).join('')}
+        </select>
+        <label>${htmlText('history.filterFrom')} <input id="filter-from" class="control filter-input" type="date" aria-describedby="filter-error"></label>
+        <label>${htmlText('history.filterTo')} <input id="filter-to" class="control filter-input" type="date" aria-describedby="filter-error"></label>
+      </div>
+      <button id="filter-clear" class="control" type="button">${htmlText('history.filterClear')}</button>
+      <span id="filter-error" class="filter-error error" role="status" hidden></span>
     </div>
     <div id="commits-scroll" class="scroll log-scroll" tabindex="-1" aria-description="${htmlText('history.selectionHint')}">
       <div id="top-spacer"></div><div id="commits" role="listbox" aria-label="${htmlText('history.commitList')}" aria-multiselectable="true"></div><div id="bottom-spacer"></div>
@@ -1185,6 +1215,7 @@ class GraphController {
 <script nonce="${nonce}" src="${asset('branches.js')}"></script>
 <script nonce="${nonce}" src="${asset('fileIcons.js')}"></script>
 <script nonce="${nonce}" src="${asset('panelChoice.js')}"></script>
+<script nonce="${nonce}" src="${asset('historyFilter.js')}"></script>
 <script nonce="${nonce}" src="${asset('graph.js')}"></script>
 </body>
 </html>`;

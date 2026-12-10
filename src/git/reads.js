@@ -103,7 +103,32 @@ class GitReads {
     return new Set(output.split(/\r?\n/).filter(isOid));
   }
 
-  /** The scan cursor counts raw rows on the requested side, before text filtering. */
+  async historyPathSuggestions(oid, query, { signal } = {}) {
+    const paths = new Set();
+    const needle = query.toLowerCase();
+    let tail = Buffer.alloc(0);
+    await this.client.scan(['ls-tree', '-r', '--full-tree', '--name-only', '-z', assertOid(oid), '--'], { signal, timeout: 3000 }, chunk => {
+      const bytes = tail.length ? Buffer.concat([tail, chunk]) : chunk;
+      let start = 0;
+      for (let end; (end = bytes.indexOf(0, start)) !== -1; start = end + 1) {
+        const file = bytes.toString('utf8', start, end);
+        const parts = file.toLowerCase();
+        if (parts.includes(needle)) {
+          for (let i = file.indexOf('/'); i !== -1; i = file.indexOf('/', i + 1)) {
+            const directory = file.slice(0, i + 1);
+            if (directory.toLowerCase().includes(needle)) paths.add(directory);
+          }
+          paths.add(file);
+          if (paths.size >= 12) return true;
+        }
+      }
+      tail = bytes.subarray(start);
+      return false;
+    });
+    return [...paths].slice(0, 12);
+  }
+
+  /** The scan cursor counts Git rows on the requested side, before text filtering. */
   async historyPage({ tips = [], compare, compareSide, skip = 0, scan, limit = PAGE_SIZE, filter, signal }) {
     if (!compare && !tips.length) return { commits: [], hasMore: false, scanned: scan ?? skip };
     let side;
@@ -117,8 +142,10 @@ class GitReads {
     }
     const input = compare ? undefined : `${tips.map(assertOid).join('\n')}\n`;
     filter = normalizeHistoryFilter(filter);
-    const base = ['log', '-z', '--topo-order', '--no-decorate', '--no-show-signature', '--no-notes',
-      `--format=tformat:${LOG_FORMAT}${filter?.message ? '%x00%b' : ''}`, ...revs];
+    const byPath = filter?.type === 'path';
+    const base = [...(byPath ? ['--literal-pathspecs'] : []), 'log', '-z', '--topo-order', '--no-decorate',
+      '--no-show-signature', '--no-notes', ...(byPath ? ['--full-history'] : []),
+      `--format=tformat:${LOG_FORMAT}${filter?.type === 'message' ? '%x00%b' : ''}`, ...revs];
     if (!filter) {
       const rows = parseLog(await this.client.text([...base, `--skip=${skip}`, `--max-count=${limit + 1}`, '--'], { signal, input }), side);
       return { commits: rows.slice(0, limit), hasMore: rows.length > limit, scanned: skip + Math.min(rows.length, limit) };

@@ -251,25 +251,51 @@ button.control.range:enabled:hover {
   flex: 1 1 auto;
   text-align: left;
 }
+.commit-filters, .filter-time, .filter-time label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.commit-filters, .filter-time { flex-wrap: wrap; }
 .commit-filters {
   flex: 0 0 auto;
-  padding: 4px calc(6px + var(--commit-gutter, 0px)) 4px 2px;
+  padding: 4px 6px;
   border-bottom: 1px solid var(--border);
 }
+.filter-text-group { position: relative; flex: 1 1 10em; min-width: 0; }
 .control.filter-input {
-  width: calc(100% - 4px);
   min-width: 0;
-  margin-inline: 2px;
-  padding-inline: 4px;
+  max-width: 100%;
+  padding-inline: 5px;
   font: inherit;
   background: var(--vscode-input-background, var(--panel));
   color: var(--vscode-input-foreground, var(--vscode-foreground));
   border-color: var(--vscode-input-border, var(--border));
 }
+.filter-text-group > input { width: 100%; }
 .filter-input::placeholder { color: var(--vscode-input-placeholderForeground, var(--muted)); }
-.commit-message, .filter-message { grid-column: message; }
-.author, .filter-author { grid-column: author; }
-.date, .filter-date { grid-column: date; }
+.filter-error { flex: 1 0 100%; }
+.filter-paths {
+  position: absolute;
+  z-index: 3;
+  inset: calc(100% + 2px) 0 auto;
+  overflow: auto;
+  background: var(--vscode-menu-background, var(--panel));
+  color: var(--vscode-menu-foreground, var(--vscode-foreground));
+  border: 1px solid var(--vscode-menu-border, var(--border));
+  box-shadow: 0 2px 8px var(--vscode-widget-shadow, #0005);
+}
+.filter-paths.filter-paths-up { inset: auto 0 calc(100% + 2px); }
+.filter-paths [role='option'] { padding: 3px 6px; cursor: pointer; overflow-wrap: anywhere; }
+.filter-paths [role='option']:hover { background: var(--vscode-list-hoverBackground); }
+.filter-paths [aria-selected='true'] {
+  color: var(--vscode-list-activeSelectionForeground, inherit);
+  background: var(--vscode-list-activeSelectionBackground);
+}
+.commit-message { grid-column: message; }
+.author { grid-column: author; }
+.date { grid-column: date; }
 .commit-message { display: flex; align-items: center; gap: 5px; padding-inline-start: .28em; min-width: 0; overflow: hidden; }
 .date, .author { opacity: .85; }
 .merge-row :is(.subject, .author, .date) { opacity: .76; }

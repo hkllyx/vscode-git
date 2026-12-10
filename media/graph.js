@@ -256,7 +256,6 @@
     painted = key;
     const laneLimit = Math.max(1, Math.min(DRAW_LANES, Math.floor((width * .25 - 5) / LANE)));
     scroll.closest('.log-pane').style.setProperty('--commit-lane-width', `${Math.min(laneLimit, state.page.columns || 1) * LANE + 5}px`);
-    filterRow.style.setProperty('--commit-gutter', `${scroll.offsetWidth - width}px`);
     const focused = document.activeElement?.closest('.commit-row, .commit-section');
     const oid = focused?.dataset.oid;
     const section = focused?.dataset.section;
@@ -316,35 +315,8 @@
     });
   }
 
-  const filterRow = $('commit-filters');
-  const filterToggle = $('toggle-filters');
-  const filterInputs = ['message', 'author', 'date'].map(key => [key, $(`filter-${key}`)]);
-  const filterTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
-  let filterTimer, composingFilter = false, filtersOpen = false;
+  const historyFilter = globalThis.gitBranchHistoryFilter($, t, send, () => setPane('log'));
   const isComparing = meta => Boolean(meta.compare);
-  function syncFilterInputs() {
-    clearTimeout(filterTimer);
-    filterTimer = undefined;
-    composingFilter = false;
-    for (const [key, input] of filterInputs) input.value = state.page.filter?.[key] ?? '';
-  }
-  function readFilter() {
-    const filter = Object.fromEntries(filterInputs.map(([key, input]) => [key, input.value.trim()]));
-    return Object.values(filter).some(Boolean) ? { ...filter, timeZone: filter.date ? filterTimeZone : '' } : null;
-  }
-  const appliedFilter = filter => JSON.stringify(filter) === JSON.stringify(state.page.filter ?? null);
-  function sendFilter(delay = 0) {
-    clearTimeout(filterTimer);
-    filterTimer = undefined;
-    if (isComparing(state.meta)) return;
-    const run = () => {
-      filterTimer = undefined;
-      const filter = readFilter();
-      if (!isComparing(state.meta) && !filterToggle.disabled && !appliedFilter(filter)) send('setFilter', { filter });
-    };
-    if (delay) filterTimer = setTimeout(run, delay);
-    else run();
-  }
 
   function renderHeader() {
     const { meta, comparison } = state;
@@ -364,14 +336,7 @@
     const target = mode?.right.label ?? t('history.selectTarget');
     selector('range', base, { title: comparing ? t('history.baseLabel', { name: base }) : base });
     selector('target', target, { title: mode ? t('history.targetLabel', { name: target }) : target, hidden: !comparing });
-    filterToggle.hidden = comparing;
-    filterToggle.disabled = !ready || comparing;
-    filterRow.hidden = comparing || !filtersOpen;
-    filterToggle.setAttribute('aria-expanded', String(!filterRow.hidden));
-    filterToggle.classList.toggle('filter-active', Boolean(state.page.filter));
-    filterToggle.title = t(state.page.filter ? 'history.filterActive' : 'history.filterCommits');
-    filterToggle.setAttribute('aria-label', filterToggle.title);
-    for (const [, input] of filterInputs) input.disabled = filterToggle.disabled;
+    historyFilter.render({ ready, comparing, filter: state.page.filter });
     $('refresh').disabled = !meta.repository || picking;
     $('exit-compare').hidden = !comparing;
     $('swap').hidden = !mode;
@@ -965,29 +930,6 @@
     const control = $(id);
     control.addEventListener('click', () => { if (!panelChoice.toggle(control)) send(intent); });
   }
-  filterToggle.addEventListener('click', () => {
-    if (filterToggle.disabled) return;
-    filtersOpen = !filtersOpen;
-    renderHeader();
-    if (filtersOpen) {
-      setPane('log');
-      filterInputs[0][1].focus();
-    }
-  });
-  for (const [, input] of filterInputs) {
-    input.addEventListener('input', event => { if (!event.isComposing) sendFilter(220); });
-    input.addEventListener('compositionstart', () => {
-      composingFilter = true;
-      clearTimeout(filterTimer);
-      filterTimer = undefined;
-    });
-    input.addEventListener('compositionend', () => { composingFilter = false; sendFilter(220); });
-    input.addEventListener('keydown', event => {
-      if (event.isComposing) return;
-      if (event.key === 'Enter') { event.preventDefault(); sendFilter(); }
-      else if (event.key === 'Escape' && input.value) { event.preventDefault(); input.value = ''; sendFilter(); }
-    });
-  }
   fileLayout.addEventListener('click', () => {
     state.filesLayout = state.filesLayout === 'tree' ? 'list' : 'tree';
     send('filesLayout', { layout: state.filesLayout });
@@ -1085,16 +1027,12 @@
       state.known = new Set(state.rowsByOid.keys());
       buildEntries();
       state.selectedCommits = new Set(state.selection.selected);
-      if (syncFilter) {
-        syncFilterInputs();
-      } else if (!comparing && !composingFilter && !filterTimer && !appliedFilter(readFilter())) {
-        // A reset may be acknowledging an older query while the user is typing.
-        sendFilter(220);
-      }
+      historyFilter.reset(state.page.filter, syncFilter);
       renderEdit(payload.editPrompt);
     } else {
       if (generation !== state.generation || repoId !== state.repoId) return;
       switch (type) {
+        case 'historyPaths': historyFilter.suggestions(payload); return;
         case 'append':
           for (const row of payload) { state.rows.push(row); state.known.add(row.oid); state.rowsByOid.set(row.oid, row); }
           buildEntries();
@@ -1102,7 +1040,7 @@
         case 'meta': {
           const changedMode = isComparing(payload) !== isComparing(state.meta);
           state.meta = payload;
-          if (changedMode) syncFilterInputs();
+          if (changedMode) historyFilter.reset(state.page.filter, true);
           state.badges = new Map(payload.badges);
           // Worktree changes can make a previously missing path available.
           state.fileMenus.clear();

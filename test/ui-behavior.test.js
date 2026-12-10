@@ -1071,7 +1071,11 @@ test('current branch history shows a shared Uncommitted Changes row before HEAD 
   const controller = new GraphController({}, registry, { open: (_repo, change) => opened.push(change) }, {});
   t.after(() => controller.dispose());
   controller.ready = true;
-  controller.view = { visible: true, webview: { postMessage: () => true } };
+  const pathSuggestions = [];
+  controller.view = { visible: true, webview: { postMessage: packet => {
+    if (packet.type === 'historyPaths') pathSuggestions.push(packet.payload);
+    return true;
+  } } };
   controller.resume();
   const send = (type, data) => controller.onMessage({ type, generation: controller.generation, repoId: repo.id, ...data });
   const virtual = `worktree:${oid}`;
@@ -1099,16 +1103,20 @@ test('current branch history shows a shared Uncommitted Changes row before HEAD 
     await waitFor(() => controller.pageLoaded, range);
     assert.equal(Boolean(controller.rows[0]?.worktree), range === 'refs/heads/main' || range === 'HEAD');
   }
-  await send('setFilter', { filter: { message: 'newest' } });
+  await send('historyPaths', { id: 1, query: 'tracked', generation: controller.generation - 1 });
+  assert.deepEqual(pathSuggestions, []);
+  await send('historyPaths', { id: 2, query: 'tracked' });
+  assert.deepEqual(pathSuggestions, [{ id: 2, paths: ['tracked.txt'] }]);
+  await send('setFilter', { filter: { type: 'message', value: 'newest' } });
   await waitFor(() => controller.pageLoaded, 'filter omits the virtual row');
   assert.deepEqual(controller.rows.map(row => row.oid), [oid]);
-  await send('setFilter', { filter: { message: 'Uncommitted' } });
+  await send('setFilter', { filter: { type: 'message', value: 'Uncommitted' } });
   await waitFor(() => controller.pageLoaded, 'filter matches the virtual row');
   assert.deepEqual(controller.rows.map(row => row.oid), [virtual]);
   assert.deepEqual(controller.rows[0].graph.edges.map(edge => edge.oid), [oid], 'missing HEAD is a boundary, not a synthetic link');
-  await send('setFilter', { filter: { message: 'Uncommitted', author: 'Git Branch Test' } });
-  await waitFor(() => controller.pageLoaded, 'author filter excludes the virtual row');
-  assert.deepEqual(controller.rows, []);
+  await send('setFilter', { filter: { type: 'sha', value: oid.slice(0, 8) } });
+  await waitFor(() => controller.pageLoaded, 'SHA filter excludes the virtual row');
+  assert.deepEqual(controller.rows.map(row => row.oid), [oid]);
   await local.git('checkout', '--detach', oid);
   repo.snapshot = await local.reads.snapshot(local.dirs, true);
   controller.repoChanged();
@@ -1551,7 +1559,7 @@ test('comparison groups fold independently without reloading history or changing
     await waitFor(() => !controller.pageState().loading && controller.rows.length === oids.length, 'load comparison commits');
     assert.deepEqual(new Set(controller.rows.map(row => row.oid)), new Set(oids));
   };
-  await send('setFilter', { filter: { message: 'target' } });
+  await send('setFilter', { filter: { type: 'message', value: 'target' } });
   await waitRows([right]);
   controller.compare(repo, ...branches);
   await waitRows([left, right]);
@@ -1587,7 +1595,7 @@ test('comparison groups fold independently without reloading history or changing
   assert.ok(controller.snapshotFiles.has(file.id));
   assert.deepEqual([...controller.fileSelection.snapshot], [file.id]);
 
-  await send('setFilter', { filter: { message: 'base' } });
+  await send('setFilter', { filter: { type: 'message', value: 'base' } });
   await send('setFilter', { filter: null });
   assert.equal(controller.generation, generation);
   assert.equal(controller.rows, rows);
@@ -1609,7 +1617,7 @@ test('comparison groups fold independently without reloading history or changing
   assert.deepEqual(controller.comparePacket.files, []);
   await send('exitComparison');
   assert.equal(controller.meta().compare, undefined);
-  assert.equal(controller.pageState().filter.message, 'target');
+  assert.deepEqual(controller.pageState().filter, { type: 'message', value: 'target' });
   await waitRows([right]);
 });
 
@@ -1856,8 +1864,9 @@ test('history HTML embeds Codicons and restricts file-icon fonts to the Webview 
     assert.doesNotMatch(html, /id="start-compare"/);
     assert.match(html, /id="refresh"[\s\S]*id="exit-compare"[\s\S]*id="toggle-filters"[^>]*aria-expanded="false" aria-controls="commit-filters"[^>]*>[^\n]*\r?\n\s*<\/div>/);
     assert.doesNotMatch(html, /id="show-files"|data-close-files/);
-    assert.match(html, /id="commit-filters"[^>]* hidden>[\s\S]*id="filter-message"[\s\S]*id="filter-author"[\s\S]*id="filter-date"[\s\S]*id="commits-scroll"/);
-    assert.doesNotMatch(html, /id="(?:commit-columns|filter-text)"/);
+    assert.match(html, /id="commit-filters"[^>]* hidden>[\s\S]*id="filter-type"[\s\S]*value="message"[\s\S]*value="author"[\s\S]*value="time"[\s\S]*value="path"[\s\S]*value="sha"/);
+    assert.match(html, /id="filter-text"[\s\S]*id="filter-paths"[^>]*role="listbox"[\s\S]*id="filter-preset"[\s\S]*value="30"[\s\S]*id="filter-from"[\s\S]*id="filter-to"[\s\S]*id="commits-scroll"/);
+    assert.doesNotMatch(html, /id="(?:commit-columns|filter-message|filter-date)"/);
     assert.doesNotMatch(html, /id="log-title"/);
     assert.match(html, /id="files"[\s\S]*<footer id="snapshot-caption"[\s\S]*<section id="details" class="details"[\s\S]*<h2[^>]*><button id="detail-title"[^>]*aria-expanded="true" aria-controls="detail-content"/);
     assert.match(html, /id="detail-content" class="detail-content scroll" tabindex="0"/);

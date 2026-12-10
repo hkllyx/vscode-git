@@ -216,11 +216,11 @@ test('comparison side limits run before pagination and compose with text filteri
   const second = await page({ compareSide: 'right', skip: 1 });
   assert.deepEqual(ids(second), [[hidden, 'right']]);
   assert.equal(second.hasMore, true);
-  const filtered = await page({ compareSide: 'right', filter: { message: 'match' } });
+  const filtered = await page({ compareSide: 'right', filter: { type: 'message', value: 'match' } });
   assert.deepEqual(ids(filtered), [[right, 'right']]);
   assert.equal(filtered.scanned, 2);
   assert.equal(filtered.hasMore, true);
-  const last = await page({ compareSide: 'right', filter: { message: 'match' }, scan: filtered.scanned });
+  const last = await page({ compareSide: 'right', filter: { type: 'message', value: 'match' }, scan: filtered.scanned });
   assert.deepEqual(ids(last), [[older, 'right']]);
   assert.equal(last.hasMore, false);
   const empty = await page({ compare: { left: compare.right, right: compare.right }, compareSide: 'right' });
@@ -398,7 +398,7 @@ test('streaming history preserves split Unicode fields and leaves lookahead for 
     const skip = Number(args[0].slice('--skip='.length));
     for (const byte of Buffer.from(rows.slice(skip).join(''))) if (consume(Buffer.from([byte]))) return;
   };
-  const options = { filter: { message: '测试', author: '', date: '' }, limit: 1, start: 0 };
+  const options = { filter: { type: 'message', value: '测试' }, limit: 1, start: 0 };
   const first = await searchHistory({ scan }, [], options);
   assert.deepEqual([first.commits[0].author, first.hasMore, first.scanned], ['测试', true, 2]);
   const second = await searchHistory({ scan }, [], { ...options, start: first.scanned });
@@ -545,7 +545,7 @@ test('history reload restores only visible commits, without replacing an explici
   assert.deepEqual(state.asPacket(), { focus: undefined, anchor: undefined, selected: [] });
 });
 
-test('history combines message, author and displayed date without dropping matches at page boundaries', async t => {
+test('history filters message, author, date range and SHA without dropping paginated matches', async t => {
   const f = await fixture(t);
   const repo = await f.repo('filter');
   const commit = async (name, date, message) => {
@@ -559,10 +559,10 @@ test('history combines message, author and displayed date without dropping match
     }
   };
   const one = await commit('Alice', '2026-12-01T09:00:00Z', 'Add login form');
-  const two = await commit('Bob', '2026-12-03T09:00:00Z', 'Fix login crash');
+  const two = await commit('Bob', '2026-12-02T09:00:00Z', 'Fix crash');
   const three = await commit('Alice', '2026-12-04T01:00:00Z', 'Tweak copy\n\nUpdates the login page.');
   const tips = [three];
-  const filter = { message: ' LOGIN ', author: 'aliCE', date: '2026/12', timeZone: 'UTC' };
+  const filter = { type: 'message', value: ' LOGIN ' };
   const first = await repo.reads.historyPage({ tips, filter, limit: 1 });
   assert.deepEqual(first.commits.map(row => row.oid), [three]);
   assert.equal(first.commits[0].body, undefined);
@@ -570,13 +570,36 @@ test('history combines message, author and displayed date without dropping match
   const next = await repo.reads.historyPage({ tips, filter, scan: first.scanned, limit: 1 });
   assert.deepEqual(next.commits.map(row => row.oid), [one]);
   assert.equal(next.hasMore, false);
-  const byAuthor = await repo.reads.historyPage({ tips, filter: { author: 'bob' } });
-  assert.deepEqual(byAuthor.commits.map(row => row.oid), [two]);
-  const byDate = await repo.reads.historyPage({ tips, filter: { date: '2026-12-03', timeZone: 'America/Los_Angeles' } });
-  assert.deepEqual(byDate.commits.map(row => row.oid), [three, two]);
-  const none = await repo.reads.historyPage({ tips, filter: { message: two.slice(0, 8) } });
-  assert.deepEqual(none.commits, []);
-  assert.equal(none.hasMore, false);
+  const matching = async filter => (await repo.reads.historyPage({ tips, filter })).commits.map(row => row.oid);
+  assert.deepEqual(await matching({ type: 'author', value: 'bob' }), [two]);
+  const date = { type: 'time', from: '2026-12-02', to: '2026-12-03', timeZone: 'America/Los_Angeles' };
+  assert.deepEqual(await matching(date), [three, two]);
+  assert.deepEqual(await matching({ ...date, timeZone: 'UTC' }), [two]);
+  assert.deepEqual(await matching({ type: 'sha', value: two.slice(0, 8).toUpperCase() }), [two]);
+  assert.deepEqual(await matching({ type: 'message', value: two.slice(0, 8) }), []);
+});
+
+test('history path filtering and suggestions use exact literal paths in the pinned tree and history', async t => {
+  const f = await fixture(t);
+  const repo = await f.repo('path-filter');
+  const file = 'src with spaces/file[1].txt';
+  const created = await repo.commit('add literal path', { [file]: 'first' });
+  const sibling = await repo.commit('add sibling', { 'src with spaces/file1.txt': 'sibling' });
+  const edited = await repo.commit('edit path', { [file]: 'second' });
+  await repo.git('--literal-pathspecs', 'rm', '--', file);
+  await repo.git('commit', '-m', 'delete literal path');
+  const deleted = (await repo.reads.head()).oid;
+  const page = async (value, options) => repo.reads.historyPage({ tips: [deleted], filter: { type: 'path', value }, ...options });
+  const ids = result => result.commits.map(row => row.oid);
+  const first = await page(file, { limit: 2 });
+  assert.deepEqual(ids(first), [deleted, edited]);
+  assert.equal(first.hasMore, true);
+  assert.deepEqual(ids(await page(file, { scan: first.scanned, limit: 2 })), [created]);
+  assert.deepEqual(ids(await page('src with spaces/')), [deleted, edited, sibling, created]);
+  assert.deepEqual(ids(await page(':(glob)**')), []);
+  assert.deepEqual(await repo.reads.historyPathSuggestions(edited, 'FILE['), [file]);
+  assert.deepEqual(await repo.reads.historyPathSuggestions(deleted, 'file['), []);
+  assert.deepEqual(await repo.reads.historyPathSuggestions(deleted, 'src with'), ['src with spaces/', 'src with spaces/file1.txt']);
 });
 
 test('merge files exclude ordinary imports and retain only paths changed against every parent', async t => {
