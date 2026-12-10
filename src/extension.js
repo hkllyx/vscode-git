@@ -13,6 +13,7 @@ const { HistoryDocuments, SCHEME } = require('./panel/historyDocuments');
 const { HEADS } = require('./git/refs');
 const { pathsOverlap } = require('./git/updateChanges');
 const { RESET_MODES } = require('./git/historyActions');
+const { MAX_WORKTREE_FILES } = require('./git/worktreeActions');
 const { SelectedChanges } = require('./git/selectedChanges');
 const { ALL, WORKTREE, resolveComparisonEndpoint } = require('./panel/historyState');
 const { BranchError, errorText, shortOid } = require('./util/format');
@@ -33,7 +34,7 @@ function activate(context) {
       if (context?.gbArea === 'branch') {
         if (id !== 'openHistory' && !vscode.workspace.isTrusted) return;
         if (!history.visible || (context.webview ?? context.webviewId) !== 'git-branch.log') return;
-        return await action(history.branches.resolve(id, context));
+        return await action(history.branches.resolve(id, context), true);
       }
       return await action(context);
     } catch (error) { await ui.report(error, registry.active); }
@@ -42,7 +43,8 @@ function activate(context) {
     if (branchActions.has(id)) return vscode.commands.executeCommand(`git-branch.${id}`, context);
   };
   history.onBranchToolbar = id => {
-    if (vscode.workspace.isTrusted && toolbarActions.has(id)) return vscode.commands.executeCommand(`git-branch.${id}`);
+    if (!vscode.workspace.isTrusted || !toolbarActions.has(id)) return;
+    return id === 'selectRepository' ? ui.chooseRepository(true) : vscode.commands.executeCommand(`git-branch.${id}`);
   };
   void vscode.commands.executeCommand('setContext', 'git-branch.tagsVisible', registry.showTags);
   register('refresh', () => registry.refresh());
@@ -68,7 +70,7 @@ function activate(context) {
   register('compare', () => ui.chooseComparison());
   register('compareWithCurrent', node => ui.compareWith(node, 'current'));
   register('compareWithUpstream', node => ui.compareWith(node, 'upstream'));
-  register('compareWith', node => ui.compareWith(node));
+  register('compareWith', (node, inPanel) => ui.compareWith(node, undefined, inPanel));
   register('mergeIntoCurrent', node => ui.integrate(node, 'merge', false));
   register('rebaseCurrent', node => ui.integrate(node, 'rebase', false));
   register('pullMerge', node => ui.integrate(node, 'merge', true));
@@ -118,10 +120,14 @@ class WorkbenchActions {
     }
   }
 
-  async chooseRepository() {
+  async chooseRepository(inPanel = false) {
     const items = this.registry.choices();
     if (!items.length) throw new BranchError(this.registry.noRepositoryMessage);
-    const selected = await vscode.window.showQuickPick(items, { title: t('repo.pickGit'), matchOnDetail: true });
+    const title = t('repo.pickGit');
+    const active = items.findIndex(item => item.id === this.registry.active?.id);
+    const selected = inPanel ? await this.pickPanel('repository', title, items.map(item => ({ ...item, icon: 'repo' })),
+      { active, marked: active, search: items.length > 5 }) :
+      await vscode.window.showQuickPick(items, { title, matchOnDetail: true });
     if (selected) await this.registry.select(selected.id);
     return selected ? this.registry.active : undefined;
   }
@@ -154,7 +160,16 @@ class WorkbenchActions {
     await vscode.commands.executeCommand('setContext', 'git-branch.tagsVisible', this.registry.showTags);
   }
 
-  async pickRef(repo, title, { localOnly = false, exclude, range, current, side, signal,
+  async pickPanel(anchor, title, items, { active, marked, search = true }) {
+    const packet = { kind: 'choice', anchor, title, active, marked, search, items: items.map(({ label, description, detail, icon, separator, disabled }) =>
+      ({ label, description, detail, icon, separator, disabled })) };
+    return this.history.askPanelSelection(packet, index => {
+      const item = Number.isInteger(index) && items[index];
+      return item && !item.separator && !item.disabled ? item : undefined;
+    });
+  }
+
+  async pickRef(repo, title, { localOnly = false, exclude, range, current, side, signal, anchor,
     snapshot = repo.snapshot, tags = Boolean(range && this.registry.showTags), guard = () => this.assertActive(repo) } = {}) {
     if (signal?.aborted) return;
     guard();
@@ -168,16 +183,15 @@ class WorkbenchActions {
       items.push({ ref: ALL, label: t('history.allBranches'), description: t('history.allBranchesDescription') });
     }
     if (side && head.oid) {
-      items.push({ ref: WORKTREE, label: t('history.workingTree'), description: description(WORKTREE), iconPath: new vscode.ThemeIcon('folder') });
+      items.push({ ref: WORKTREE, label: t('history.workingTree'), description: description(WORKTREE), icon: 'folder' });
       if (current === 'HEAD' || exclude === 'HEAD') items.push({ ref: 'HEAD', label: 'HEAD', description: description('HEAD') });
     }
     for (const { kind, label } of refSections({ remotes: !localOnly, tags })) {
       const refs = sectionRefs(snapshot, kind).filter(item => item.oid && (side || item.ref !== exclude));
       if (!refs.length) continue;
-      items.push({ label, kind: vscode.QuickPickItemKind.Separator });
+      items.push({ label, separator: true });
       items.push(...refs.map(item => ({
-        ref: item.ref, label: item.name, description: description(item.ref, item.oid),
-        iconPath: new vscode.ThemeIcon(refAppearance(item, head).icon)
+        ref: item.ref, label: item.name, description: description(item.ref, item.oid), icon: refAppearance(item, head).icon
       })));
     }
     const available = item => item.ref && item.ref !== exclude;
@@ -185,13 +199,26 @@ class WorkbenchActions {
     const active = items.find(item => available(item) && item.ref === preferred) ??
       items.find(item => available(item) && item.ref !== WORKTREE) ?? items.find(available);
     if (!active) throw new BranchError(t('branch.noAvailable'));
+    if (anchor) {
+      const cancel = () => this.history.cancelPanelSelection(anchor);
+      signal?.addEventListener('abort', cancel, { once: true });
+      try {
+        const marked = items.findIndex(item => (range || current) && item.ref === (range || current));
+        const selected = await this.pickPanel(anchor, title, items.map(item => ({ ...item, disabled: !available(item) })),
+          { active: items.indexOf(active), marked });
+        if (!selected || signal?.aborted) return;
+        guard();
+        return selected.ref;
+      } finally { signal?.removeEventListener('abort', cancel); }
+    }
     const picker = vscode.window.createQuickPick();
     const cancel = () => picker.hide();
     const ref = await new Promise(resolve => {
       picker.title = title;
       picker.matchOnDescription = true;
-      picker.items = items;
-      picker.activeItems = [active];
+      picker.items = items.map(({ separator, icon, ...item }) => ({ ...item,
+        ...(separator ? { kind: vscode.QuickPickItemKind.Separator } : {}), ...(icon ? { iconPath: new vscode.ThemeIcon(icon) } : {}) }));
+      picker.activeItems = [picker.items[items.indexOf(active)]];
       let accepted;
       picker.onDidAccept(() => {
         const candidate = picker.selectedItems[0]?.ref;
@@ -231,12 +258,15 @@ class WorkbenchActions {
     if (show) await this.history.show();
   }
 
-  async chooseRange() {
+  async chooseRange({ anchor } = {}) {
     // A range opened during Show Tags should use the new tag snapshot, not the old one.
+    const scope = this.history.generation;
     if (this.tagUpdate) await this.tagUpdate;
-    const repo = await this.repo();
+    if (anchor && (!this.history.visible || scope !== this.history.generation)) return;
+    const repo = anchor ? this.registry.active : await this.repo();
     if (!repo) return;
-    const ref = await this.pickRef(repo, t('history.pickRange'), { range: this.history.range });
+    if (anchor) this.assertActive(repo);
+    const ref = await this.pickRef(repo, t('history.pickRange'), { range: this.history.range, anchor });
     if (ref) await this.applyRange(repo, ref, false);
   }
 
@@ -589,29 +619,35 @@ class WorkbenchActions {
     guard();
     if (!choices.files.length) throw new BranchError(t('git.worktreeSelectionEmpty'));
     const title = { commit: t('command.commitWorktree'), rollback: t('command.rollbackWorktree'), stash: t('command.stashWorktree') }[kind];
-    const items = choices.files.map(change => ({ change, label: change.rename ? `${change.source} → ${change.file}` : change.file,
+    const initialAmend = kind === 'commit' ? await actions.amendable({ base: head.oid }) : undefined;
+    guard();
+    const files = choices.files.map((change, index) => ({ id: String(index), path: change.file, pathKey: Buffer.from(change.file).toString('base64'),
+      from: change.rename ? change.source : undefined,
+      status: change.untracked ? 'A' : change.rename ? 'R' : change.xy.replace('.', '')[0],
       description: change.untracked ? t('action.worktreeUntracked') : change.xy[0] === '.' ? t('action.worktreeUnstaged')
         : change.xy[1] === '.' ? t('action.worktreeStaged') : t('action.worktreeMixed') }));
-    const pick = await vscode.window.showQuickPick(items, { canPickMany: true, ignoreFocusOut: true,
-      title: `${title} · ${repo.name} · ${choices.branch.name}`, placeHolder: t('action.worktreePickFiles') });
-    if (!pick?.length) return;
+    const pick = await this.history.askPanelSelection({ kind: 'files', title, detail: `${repo.name} · ${choices.branch.name}`,
+      hint: t('action.worktreePickFiles'), limitHint: t('git.worktreeSelectionLimit', { count: MAX_WORKTREE_FILES }), files,
+      limit: MAX_WORKTREE_FILES, accept: kind === 'commit' ? t('history.worktreeCommitButton') : t('history.continueSelection'),
+      amend: initialAmend ? t('history.worktreeAmendButton') : undefined }, value => {
+      const { ids, amend } = value ?? {};
+      if (!Array.isArray(ids) || !ids.length || ids.length > MAX_WORKTREE_FILES || new Set(ids).size !== ids.length ||
+        !ids.every(id => typeof id === 'string' && files[id]?.id === id) || typeof amend !== 'boolean' || (amend && !initialAmend)) return;
+      return { changes: ids.map(id => choices.files[id]), amend };
+    }, id => {
+      if (typeof id === 'string' && files[id]?.id === id) return this.history.previewWorktreeFile(repo, head, files[id].pathKey, guard);
+    });
+    if (!pick) return;
     guard();
-    const plan = await actions.plan(kind, choices, pick.map(item => item.change));
+    const plan = await actions.plan(kind, choices, pick.changes);
     guard();
-    let message, amend = false;
+    let message;
+    const { amend } = pick;
     if (kind === 'commit') {
-      const existing = await actions.amendable(plan);
+      const existing = amend ? await actions.amendable(plan) : undefined;
+      if (amend && !existing) throw new BranchError(t('git.worktreeAmendUnavailable'));
       guard();
-      if (existing) {
-        const mode = await vscode.window.showQuickPick([
-          { label: t('history.worktreeCommitButton'), amend: false },
-          { label: t('history.worktreeAmendButton'), description: shortOid(plan.base), amend: true }
-        ], { title, ignoreFocusOut: true });
-        if (!mode) return;
-        amend = mode.amend;
-      }
-      guard();
-      message = await this.history.askCommitMessage(repo, head, plan.base, amend ? existing.message : '', amend ? 'amend' : 'commit');
+      message = await this.history.askCommitMessage(repo, head, plan.base, existing?.message ?? '', amend ? 'amend' : 'commit');
       if (message === undefined) return;
     } else if (kind === 'rollback') {
       const shown = plan.paths.slice(0, 8).map(file => `• ${JSON.stringify(file)}`);
@@ -654,7 +690,7 @@ class WorkbenchActions {
     if (target) await this.startComparison(repo, base, target);
   }
 
-  async compareWith(node, mode) {
+  async compareWith(node, mode, inPanel = false) {
     if (!node) return;
     const repo = await this.repo(node);
     const base = await repo.actions.named(node.ref);
@@ -667,7 +703,8 @@ class WorkbenchActions {
       if (!target || target === base.ref) throw new BranchError(t('action.compareNoUpstream'));
       if (!await repo.reads.resolveCommit(target)) throw new BranchError(t('action.compareMissingUpstream'));
     } else {
-      target = await this.pickComparisonRef(repo, 'right', { title: t('action.comparePickWith', { name: base.name }), exclude: base.ref });
+      target = await this.pickComparisonRef(repo, 'right', { title: t('action.comparePickWith', { name: base.name }), exclude: base.ref,
+        anchor: inPanel ? `branch:${base.ref}` : undefined });
     }
     if (target) await this.startComparison(repo, base.ref, target);
   }

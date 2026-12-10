@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  globalThis.gitBranchCreateBranches = ({ el, button, codicon, t, send, toolbar, list }) => {
+  globalThis.gitBranchCreateBranches = ({ el, button, codicon, t, send, toolbar, list, toggleChoice }) => {
     let current, selected, tabStop;
     const collapsed = new Set();
     const rows = new Map();
@@ -20,8 +20,11 @@
     };
     const chooseLabel = t('command.selectRepository');
     const chooseName = el('span', 'ellipsis', chooseLabel);
-    const choose = button('control range', undefined, () => toolbarAction('selectRepository'), chooseLabel);
+    const choose = button('control range', undefined, () => { if (!toggleChoice(choose)) toolbarAction('selectRepository'); }, chooseLabel);
+    choose.id = 'repository-choice';
     choose.setAttribute('aria-haspopup', 'dialog');
+    choose.setAttribute('aria-expanded', 'false');
+    choose.setAttribute('aria-controls', 'panel-choice');
     choose.append(codicon('repo'), chooseName);
     choose.disabled = true;
     const tools = el('div', 'toolbar-actions branch-tools');

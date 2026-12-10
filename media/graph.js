@@ -78,7 +78,12 @@
     return icon;
   }
 
-  const renderBranches = globalThis.gitBranchCreateBranches({ el, button, codicon, t, send,
+  const panelChoice = globalThis.gitBranchCreatePanelChoice({ el, codicon, t, send, popup: $('panel-choice'), findAnchor: anchor => {
+    if (anchor === 'repository') return $('branch-toolbar').querySelector('#repository-choice');
+    if (anchor?.startsWith('branch:')) return $('branch-list').querySelector(`[data-branch-ref="${CSS.escape(anchor.slice(7))}"]`);
+    return anchor === 'range' || anchor === 'target' ? $(anchor) : undefined;
+  } });
+  const renderBranches = globalThis.gitBranchCreateBranches({ el, button, codicon, t, send, toggleChoice: panelChoice.toggle,
     toolbar: $('branch-toolbar'), list: $('branch-list') });
   const fileIcons = globalThis.gitBranchCreateFileIcons({ el, codicon, onChange: () => {
     if (state.generation) renderFiles();
@@ -350,7 +355,7 @@
     const selector = (id, label, { title = label, hidden = false } = {}) => {
       const control = $(id);
       control.hidden = hidden;
-      control.disabled = !ready || picking;
+      control.disabled = !ready;
       control.title = title;
       control.setAttribute('aria-label', title);
       control.lastElementChild.textContent = label;
@@ -437,11 +442,17 @@
     updateFileSelection(source, next);
   }
 
+  function fileLabel(file, inTree) {
+    const separator = file.path.lastIndexOf('/');
+    const label = el('span', 'file-label');
+    label.append(el('span', `file-name ellipsis status-${file.status}`, file.path.slice(separator + 1)));
+    if (!inTree && separator >= 0) label.append(el('span', 'file-directory ellipsis', file.path.slice(0, separator)));
+    return label;
+  }
+
   function fileRow(file, source, depth) {
     const inTree = depth !== undefined;
     const path = file.from ? `${file.from} → ${file.path}` : file.path;
-    const separator = file.path.lastIndexOf('/');
-    const name = file.path.slice(separator + 1);
     const label = STATUS[file.status] || t('history.statusChange');
     const note = file.ambiguous ? t('history.cannotCombine') : file.includesGap ? t('history.includesUnselected') : '';
     const row = button(inTree ? 'file-row tree-file' : 'file-row', '', event => selectFile(event, file, source),
@@ -451,12 +462,9 @@
     // A single click only moves the selection; the Diff opens on double click.
     row.addEventListener('dblclick', () => { if (!file.ambiguous) send('openDiff', { token: file.id }); });
     markFileSelection(row, state.selectedFiles[source].has(file.id));
-    const fileLabel = el('span', 'file-label');
-    fileLabel.append(el('span', `file-name ellipsis status-${file.status}`, name));
-    if (!inTree && separator >= 0) fileLabel.append(el('span', 'file-directory ellipsis', file.path.slice(0, separator)));
     const icon = fileIcons.icon(file.path, false);
     if (icon) row.append(icon);
-    row.append(fileLabel);
+    row.append(fileLabel(file, inTree));
     if (file.submodule) row.append(el('span', 'submodule', t('history.submodule')));
     if (note) row.append(codicon('warning', 'file-warning'));
     const diffLabel = file.ambiguous ? `${label} · ${path}` : t('history.openDiffLabel', { status: label, path, commit: '' });
@@ -518,13 +526,13 @@
     return tree;
   }
 
-  function fileTree(root, list, source, scope, limit) {
+  function fileTree(root, list, source, scope, limit, rowFor) {
     const { compact = true, separator = '/' } = state.treeOptions ?? {};
     const fill = (container, folder, depth, topLevel = false) => {
       // Entries are inserted in full-path order; a directory takes its first file's position.
       for (const node of folder.entries) {
         if (node.index >= limit) break;
-        if (!node.dirs) { container.append(fileRow(list[node.index], source, depth)); continue; }
+        if (!node.dirs) { container.append(rowFor(list[node.index], source, depth)); continue; }
         const key = `${source}:${scope}:${node.pathKey}`;
         let end = node;
         let label = node.name;
@@ -554,10 +562,10 @@
     }
   }, { root: files, rootMargin: `0px 0px ${8 * ROW}px 0px` });
 
-  function renderFileBatch(root, list, source, scope, limit, next) {
+  function renderFileBatch(root, list, source, scope, limit, next, rowFor = fileRow) {
     const sorted = sortedFiles(list);
-    if (state.filesLayout === 'tree') fileTree(root, sorted, source, scope, limit);
-    else for (const file of sorted.slice(0, limit)) root.append(fileRow(file, source));
+    if (state.filesLayout === 'tree') fileTree(root, sorted, source, scope, limit, rowFor);
+    else for (const file of sorted.slice(0, limit)) root.append(rowFor(file, source));
     if (limit < list.length) {
       const end = el('div', 'file-page-end');
       end.setAttribute('aria-hidden', 'true');
@@ -604,6 +612,142 @@
     if (restoreFocus) activeTab.focus();
   }
 
+  const pickTitle = $('worktree-pick-title');
+  const pickControls = $('worktree-pick-controls');
+  const pickSearch = $('worktree-pick-search');
+  const pickFooter = $('worktree-pick-footer');
+  const pickAccept = $('worktree-pick-accept');
+  const pickAmend = $('worktree-pick-amend');
+  let worktreePick;
+
+  function updateWorktreeCount() {
+    const { packet, selected } = worktreePick;
+    const count = selected.size;
+    $('worktree-pick-count').textContent = t('history.worktreePickedCount', { count, total: packet.files.length });
+    pickAccept.disabled = pickAmend.disabled = !count;
+    $('worktree-pick-hint').textContent = count === packet.limit ? packet.limitHint : packet.hint;
+    for (const checkbox of files.querySelectorAll('input[type=checkbox]')) checkbox.disabled = count === packet.limit && !checkbox.checked;
+  }
+
+  function worktreePickRow(file, _source, depth) {
+    const { packet, selected } = worktreePick;
+    const inTree = depth !== undefined;
+    const path = file.from ? `${file.from} → ${file.path}` : file.path;
+    const title = `${path} · ${file.description}`;
+    const row = el('div', `file-row worktree-pick-row${inTree ? ' tree-file' : ''}`, undefined, title);
+    if (inTree) row.style.setProperty('--tree-depth', depth);
+    const label = el('label', 'worktree-pick-label');
+    const checkbox = el('input');
+    checkbox.type = 'checkbox';
+    checkbox.dataset.pickFile = file.id;
+    checkbox.checked = selected.has(file.id);
+    checkbox.setAttribute('aria-label', title);
+    checkbox.addEventListener('change', () => {
+      if (checkbox.checked) selected.add(file.id); else selected.delete(file.id);
+      updateWorktreeCount();
+    });
+    label.append(checkbox);
+    const icon = fileIcons.icon(file.path, false);
+    if (icon) label.append(icon);
+    label.append(fileLabel(file, inTree), el('span', 'worktree-pick-status muted ellipsis', file.description));
+    const preview = button('link worktree-pick-preview', t('command.showDiff'), () => send('panelSelection', {
+      action: 'preview', id: packet.id, value: file.id
+    }));
+    preview.dataset.previewFile = file.id;
+    preview.setAttribute('aria-label', `${t('command.showDiff')} · ${path}`);
+    row.append(label, preview);
+    return row;
+  }
+
+  function renderWorktreeFiles() {
+    const { visible, limit } = worktreePick;
+    const root = document.createDocumentFragment();
+    if (visible.length) renderFileBatch(root, visible, 'worktree-pick', '', limit, () => {
+      worktreePick.limit += FILE_BATCH;
+      renderFiles();
+    }, worktreePickRow);
+    else root.append(el('div', 'empty muted', t('history.noMatchingOptions')));
+    const offset = files.dataset.tab === 'worktree-pick' ? files.scrollTop : 0;
+    const dataset = document.activeElement?.dataset;
+    files.replaceChildren(root);
+    files.dataset.tab = 'worktree-pick';
+    files.setAttribute('role', 'group');
+    files.setAttribute('aria-labelledby', pickTitle.id);
+    files.scrollTop = offset;
+    for (const [property, attr] of [['pickFile', 'pick-file'], ['previewFile', 'preview-file'], ['fileFolder', 'file-folder']]) {
+      if (dataset?.[property]) files.querySelector(`[data-${attr}="${CSS.escape(dataset[property])}"]`)?.focus({ preventScroll: true });
+    }
+    updateWorktreeCount();
+  }
+
+  function showWorktreePick(packet, restore = true) {
+    const next = packet?.kind === 'files' ? packet : undefined;
+    if (next?.id === worktreePick?.packet.id) return false;
+    if (next) {
+      const previous = worktreePick?.previous ?? { focus: document.activeElement, pane: panes.dataset.pane,
+        side: workbench.dataset.side, scroll: files.scrollTop };
+      worktreePick = { packet: next, previous, selected: new Set(), visible: next.files, limit: FILE_BATCH };
+      pickTitle.textContent = next.title;
+      $('worktree-pick-context').textContent = $('worktree-pick-context').title = next.detail;
+      pickSearch.value = '';
+      pickAccept.textContent = next.accept;
+      pickAmend.hidden = !next.amend;
+      pickAmend.textContent = next.amend ?? '';
+      pickTitle.hidden = pickControls.hidden = pickFooter.hidden = false;
+      $('file-tabs').hidden = $('snapshot-caption').hidden = true;
+      showWorkbenchSide('history');
+      setPane('files');
+      renderFiles();
+      renderDetail();
+      pickSearch.focus();
+    } else {
+      const { previous } = worktreePick;
+      worktreePick = undefined;
+      for (const key of state.directories.keys()) if (key.startsWith('worktree-pick:')) state.directories.delete(key);
+      pickTitle.hidden = pickControls.hidden = pickFooter.hidden = true;
+      $('file-tabs').hidden = false;
+      files.setAttribute('role', 'tabpanel');
+      if (restore) {
+        showWorkbenchSide(previous.side);
+        setPane(previous.pane);
+      }
+      renderFiles();
+      renderDetail();
+      if (restore) {
+        files.scrollTop = previous.scroll;
+        previous.focus?.focus({ preventScroll: true });
+      }
+    }
+    return true;
+  }
+
+  function finishWorktreePick(action, amend = false) {
+    if (!worktreePick || (action === 'accept' && !worktreePick.selected.size)) return;
+    send('panelSelection', { id: worktreePick.packet.id, action, value: { amend, ids: [...worktreePick.selected] } });
+  }
+
+  $('worktree-pick-cancel').addEventListener('click', () => finishWorktreePick('cancel'));
+  pickAccept.addEventListener('click', () => finishWorktreePick('accept'));
+  pickAmend.addEventListener('click', () => finishWorktreePick('accept', true));
+  function searchWorktreePick() {
+    if (!worktreePick) return;
+    const query = pickSearch.value.trim().toLowerCase();
+    const { packet } = worktreePick;
+    worktreePick.visible = query ? packet.files.filter(file => [file.path, file.from, file.description]
+      .some(value => value?.toLowerCase().includes(query))) : packet.files;
+    worktreePick.limit = FILE_BATCH;
+    files.scrollTop = 0;
+    renderFiles();
+  }
+  pickSearch.addEventListener('input', event => { if (!event.isComposing) searchWorktreePick(); });
+  pickSearch.addEventListener('compositionend', searchWorktreePick);
+  $('file-pane').addEventListener('keydown', event => {
+    if (!worktreePick || event.isComposing || event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    finishWorktreePick('cancel');
+  });
+
   function renderFiles() {
     filePagination.disconnect();
     filePageEnds.clear();
@@ -613,6 +757,13 @@
     files.dataset.indentGuides = treeOptions?.guides ?? 'onHover';
     files.classList.toggle('hide-tree-arrows', fileIcons.hidesArrows);
     files.classList.toggle('align-tree-icons', Boolean(fileIcons.alignFileIconsWithArrows));
+    const layoutLabel = t(state.filesLayout === 'tree' ? 'history.viewList' : 'history.viewTree');
+    fileLayout.title = layoutLabel;
+    fileLayout.setAttribute('aria-label', layoutLabel);
+    fileLayout.lastElementChild.textContent = layoutLabel;
+    fileLayout.firstElementChild.className = `codicon codicon-${state.filesLayout === 'tree' ? 'list-flat' : 'list-tree'}`;
+    fileLayout.disabled = Boolean(meta.message);
+    if (worktreePick) { renderWorktreeFiles(); return; }
     const snapshot = Boolean(meta.compare && state.snapshot);
     const workingTree = Boolean(meta.compare?.workingTree);
     const multi = !snapshot && selection.selected?.length > 1;
@@ -626,12 +777,6 @@
     const active = document.activeElement;
     const restoreFocus = active !== files && files.contains(active);
     const { fileId: focusedFile, fileFolder: focusedFolder } = active?.dataset || {};
-    const layoutLabel = t(state.filesLayout === 'tree' ? 'history.viewList' : 'history.viewTree');
-    fileLayout.title = layoutLabel;
-    fileLayout.setAttribute('aria-label', layoutLabel);
-    fileLayout.lastElementChild.textContent = layoutLabel;
-    fileLayout.firstElementChild.className = `codicon codicon-${state.filesLayout === 'tree' ? 'list-flat' : 'list-tree'}`;
-    fileLayout.disabled = Boolean(meta.message);
     const count = !meta.message && !packet?.selectionOverLimit && packet?.files ? list.length : undefined;
     const countLabel = count === undefined ? '' : multi
       ? t('history.combinedSummary', { selected: selection.selected.length, count })
@@ -691,7 +836,7 @@
   function renderDetail() {
     const { detail, loading, focus, selected } = state.selection;
     const multi = (selected?.length || 0) > 1;
-    const hidden = multi || Boolean(state.rowsByOid.get(focus)?.worktree || (state.meta.compare && (state.snapshot || !detail)));
+    const hidden = Boolean(worktreePick) || multi || Boolean(state.rowsByOid.get(focus)?.worktree || (state.meta.compare && (state.snapshot || !detail)));
     const offset = details.dataset.oid === detail?.oid ? detailBody.scrollTop : 0;
     details.dataset.oid = detail?.oid || '';
     details.hidden = hidden;
@@ -771,6 +916,7 @@
     if (!all && !copy && !clear && !edit && !editSource) return;
     const inLog = scroll.contains(target), inFiles = files.contains(target);
     const source = inLog ? 'log' : inFiles ? files.dataset.tab : undefined;
+    if (source === 'worktree-pick') return;
     if ((edit && !inLog) || (editSource && !inFiles)) return;
     if (copy && !(inLog ? state.selectedCommits.size : state.selectedFiles[source]?.size)) return;
     if (all || clear) window.getSelection()?.removeAllRanges();
@@ -816,7 +962,8 @@
 
   for (const [id, intent] of Object.entries({ range: 'chooseRange', target: 'chooseTarget', refresh: 'refresh',
     swap: 'swap', 'exit-compare': 'exitComparison' })) {
-    $(id).addEventListener('click', () => send(intent));
+    const control = $(id);
+    control.addEventListener('click', () => { if (!panelChoice.toggle(control)) send(intent); });
   }
   filterToggle.addEventListener('click', () => {
     if (filterToggle.disabled) return;
@@ -898,6 +1045,11 @@
     for (const item of sides) press(item, item.dataset.workbenchSide === side);
   }
   for (const control of sides) control.addEventListener('click', () => showWorkbenchSide(control.dataset.workbenchSide));
+
+  function renderPanelSelection(packet, restore) {
+    showWorktreePick(packet, restore);
+    panelChoice.show(packet);
+  }
 
   window.addEventListener('message', ({ data: packet }) => {
     if (!packet || !Number.isInteger(packet.generation)) return;
@@ -1002,6 +1154,7 @@
           return;
         case 'fileMenu': state.fileMenus.set(payload.token, payload.editSource); return;
         case 'showHistoryPane': showWorkbenchSide('history'); return;
+        case 'panelSelection': renderPanelSelection(payload); return;
         case 'editPrompt': renderEdit(payload); return;
         default: return;
       }
@@ -1012,6 +1165,8 @@
     renderLogStatus();
     if (type === 'reset' || type === 'meta' || (type === 'selection' && !state.snapshot) || (type === 'comparison' && state.snapshot)) renderFiles();
     if (type === 'reset' || type === 'meta' || type === 'selection') renderDetail();
+    if (type === 'reset') renderPanelSelection(payload.panelSelection, false);
+    panelChoice.place();
     onViewport();
   });
 

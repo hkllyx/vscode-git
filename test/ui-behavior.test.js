@@ -61,6 +61,7 @@ async function workbench(local, window, { textDocuments = [], executed = [], ava
       commitCommand(kind, { rows, guard = noop }) { return this.ui.historyCommit(kind, repo, repo.snapshot.head, rows, guard); }
       worktreeCommand(kind, { guard = noop } = {}) { return this.ui.localChanges(kind, repo, repo.snapshot.head, guard); }
       askCommitMessage(...args) { return window.askCommitMessage(...args); }
+      askPanelSelection(packet, submit) { return submit(window.panelSelection?.(packet)); }
     } },
     './panel/historyDocuments': { HistoryDocuments: class {} }, './views/editorActions': { EditorActions: class {} }
   });
@@ -789,13 +790,13 @@ test('Uncommitted Changes picks specific files, prompts once for Rollback, and u
   await local.write('new.txt', 'stash this');
   let approveRollback = false, mode, selected = 'picked.txt', confirmations = 0;
   const action = await workbench(local, {
-    showQuickPick: (items, options) => {
-      if (!options.canPickMany) {
-        assert.deepEqual(items.map(item => item.amend), [false, true]);
-        return items[1];
-      }
-      assert.ok(options.title.includes('worktree-menu · main'));
-      return items.filter(item => item.label === selected);
+    showQuickPick: () => assert.fail('Worktree operations should stay in the Git panel'),
+    panelSelection: packet => {
+      assert.equal(packet.kind, 'files');
+      assert.equal(packet.detail, 'worktree-menu · main');
+      assert.equal(packet.limit, 200);
+      const ids = packet.files.filter(item => item.path === selected).map(item => item.id);
+      return { ids, amend: Boolean(packet.amend) };
     },
     showWarningMessage: (_title, { modal, detail }, button) => {
       confirmations++;
@@ -827,6 +828,113 @@ test('Uncommitted Changes picks specific files, prompts once for Rollback, and u
   assert.equal(mode, 'amend');
   assert.equal((await local.reads.commit(await local.head())).message.trim(), 'updated message');
   assert.equal(confirmations, 2, 'only rollback has a modal confirmation');
+});
+
+test('panel repository, range, and branch context pickers share grouped choices without native Quick Pick', async t => {
+  const f = await fixture(t);
+  const local = await f.repo('panel-ref-picker');
+  await local.commit('first');
+  await local.git('branch', 'topic');
+  await local.git('tag', 'v1');
+  const seen = [];
+  const action = await workbench(local, {
+    createQuickPick: () => assert.fail('a panel entry must not open native Quick Pick'),
+    showQuickPick: () => assert.fail('the repository toolbar must stay in the panel'),
+    showErrorMessage: value => assert.fail(value), showWarningMessage: value => assert.fail(value),
+    panelSelection: packet => {
+      seen.push(packet.anchor);
+      assert.equal(packet.kind, 'choice');
+      if (packet.anchor === 'repository') {
+        assert.equal(packet.search, false);
+        assert.equal(packet.items[packet.active].label, 'panel-ref-picker');
+        return 1;
+      }
+      if (packet.anchor === 'range') {
+        assert.deepEqual(packet.items.filter(item => item.separator).map(item => item.label), ['Local', 'Tags']);
+        assert.equal(packet.items[packet.active].label, 'main');
+        return packet.items.findIndex(item => item.label === 'v1');
+      }
+      assert.equal(packet.items.find(item => item.label === 'topic').disabled, true);
+      assert.equal(packet.items.find(item => item.label === 'topic').description, 'Base');
+      return packet.items.findIndex(item => item.label === 'Working Tree');
+    }
+  });
+  const { history, registry } = action;
+  registry.showTags = true;
+  registry.active.snapshot = await local.reads.snapshot(local.dirs, true);
+  const main = registry.active;
+  let picked;
+  registry.choices = () => [{ id: main.id, label: main.name }, { id: 'other', label: 'other' }];
+  registry.select = id => { picked = id; };
+  await history.onBranchToolbar('selectRepository');
+  assert.equal(picked, 'other');
+  await history.ui.chooseRange({ anchor: 'range' });
+  assert.equal(history.range, 'refs/tags/v1');
+  await action('compareWith', branchContext(action, 'refs/heads/topic'));
+  assert.equal(history.comparison.left.ref, 'refs/heads/topic');
+  assert.equal(history.comparison.right.worktree, true);
+  assert.deepEqual(seen, ['repository', 'range', 'branch:refs/heads/topic']);
+});
+
+test('panel selections reject stale and malformed responses and cancel in-flight prompts', async () => {
+  const { GraphController } = loadWithMocks(require.resolve('../src/panel/graphController'), { vscode: { workspace: { isTrusted: true } } });
+  const sent = [];
+  const controller = new GraphController({}, { onChange: () => ({ dispose() {} }) }, {}, {});
+  controller.ready = true;
+  controller.view = { visible: true, webview: { postMessage: packet => sent.push(packet) } };
+  const send = (id, action, value, generation = controller.generation) =>
+    controller.onMessage({ type: 'panelSelection', generation, id, action, value });
+  const first = controller.askPanelSelection({ kind: 'choice', anchor: 'range' }, value => value === 0 ? 'allowed' : undefined);
+  const id = sent.at(-1).payload.id;
+  await send('stale', 'accept', 0);
+  await send(id, 'accept', 0, controller.generation - 1);
+  await send(id, 'accept', 1);
+  assert.equal(controller.panelSelection.packet.id, id);
+  await send(id, 'accept', 0);
+  assert.equal(await first, 'allowed');
+  const second = controller.askPanelSelection({ kind: 'files' }, () => assert.fail('canceled selections must not submit'));
+  const secondId = sent.at(-1).payload.id;
+  controller.pause();
+  assert.equal(await second, undefined);
+  await send(secondId, 'accept', { ids: ['0'], amend: false });
+  assert.equal(controller.panelSelection, undefined);
+  controller.dispose();
+});
+
+test('file picking previews only the current worktree snapshot and never accepts a late diff', async () => {
+  const { GraphController } = loadWithMocks(require.resolve('../src/panel/graphController'), { vscode: { workspace: { isTrusted: true } } });
+  const head = { ref: 'refs/heads/main', oid: '1'.repeat(40) };
+  const pathKey = Buffer.from('file.txt').toString('base64');
+  const change = { path: 'file.txt', pathKey, workingTree: true };
+  let read, preview;
+  const repo = { id: 'repo', snapshot: { head, byRef: new Map(), allRefs: [] }, reads: { worktreeFiles: (oid, options) => {
+    assert.equal(oid, head.oid);
+    assert.equal(typeof options.signal.aborted, 'boolean');
+    return new Promise(resolve => { read = resolve; });
+  } } };
+  const registry = { active: repo, onChange: () => ({ dispose() {} }) };
+  const controller = new GraphController({}, registry, { open: (target, file, signal, current) => {
+    assert.equal(target, repo);
+    assert.equal(signal.aborted, false);
+    assert.equal(current(), true);
+    preview = file;
+  } }, {});
+  controller.ready = true;
+  controller.view = { visible: true, webview: { postMessage() {} } };
+  const picked = controller.askPanelSelection({ kind: 'files' }, () => undefined);
+  const loading = controller.previewWorktreeFile(repo, head, pathKey, () => {});
+  read([change]);
+  await loading;
+  assert.equal(preview.worktreeHead, head.oid);
+  assert.equal(preview.caption, '11111111 → Working Tree');
+  preview = undefined;
+  const late = controller.previewWorktreeFile(repo, head, pathKey, () => {});
+  controller.cancelPanelSelection();
+  read([change]);
+  await late;
+  assert.equal(preview, undefined);
+  assert.equal(await picked, undefined);
+  controller.dispose();
 });
 
 test('worktree commands require a current virtual row and refresh only the comparison worktree endpoint', async () => {

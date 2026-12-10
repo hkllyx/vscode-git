@@ -151,6 +151,30 @@ class GraphController {
       if (kind !== except && !(except === 'comparison' && kind === 'worktree')) this.cancel(kind);
     }
     this.finishEdit();
+    this.cancelPanelSelection();
+  }
+
+  askPanelSelection(packet, submit, preview) {
+    if (!this.visible) return Promise.resolve();
+    this.cancelPanelSelection();
+    packet = { ...packet, id: randomBytes(16).toString('hex') };
+    return new Promise(resolve => {
+      this.panelSelection = { packet, submit, preview, resolve };
+      this.send('panelSelection', packet);
+    });
+  }
+
+  cancelPanelSelection(anchor) {
+    const selection = this.panelSelection;
+    if (selection && (anchor === undefined || selection.packet.anchor === anchor)) this.finishPanelSelection(selection);
+  }
+
+  finishPanelSelection(selection, value) {
+    if (selection !== this.panelSelection) return;
+    this.panelSelection = undefined;
+    this.cancel('panelPreview');
+    this.send('panelSelection', null);
+    selection.resolve(value);
   }
 
   finishEdit(value) {
@@ -281,7 +305,7 @@ class GraphController {
     const exclude = comparisonRef(peer);
     this.send('meta', this.meta());
     try {
-      const ref = await this.ui.pickComparisonRef(repo, side, { exclude, current, signal });
+      const ref = await this.ui.pickComparisonRef(repo, side, { exclude, current, signal, anchor: side === 'left' ? 'range' : 'target' });
       if (signal.aborted || !ref || ref === current || ref === exclude) return;
       const endpoint = await resolveComparisonEndpoint(repo, ref);
       const left = side === 'left' ? endpoint : peer;
@@ -393,7 +417,7 @@ class GraphController {
     this.send('reset', { meta: this.meta(), rows: this.rows, page: this.pageState(), filesLayout: this.filesLayout,
       treeOptions: this.fileTreeOptions(), keepSnapshot: this.keepSnapshot,
       selection: this.selectionPacket || { ...this.selection.asPacket(), revision: this.selectionRevision }, comparison: this.comparePacket,
-      editPrompt: this.editPrompt?.packet });
+      editPrompt: this.editPrompt?.packet, panelSelection: this.panelSelection?.packet });
   }
 
   resume() {
@@ -765,6 +789,27 @@ class GraphController {
     if (side) void this.syncHistoryWorktree();
   }
 
+  async previewWorktreeFile(repo, head, pathKey, check) {
+    check();
+    const selection = this.panelSelection;
+    const request = this.start('panelPreview');
+    const current = () => this.panelSelection === selection && this.active('panelPreview', request) &&
+      this.canRead && this.registry.active === repo && sameHead(repo.snapshot.head, head);
+    try {
+      const files = await repo.reads.worktreeFiles(head.oid, { signal: request.signal });
+      if (!current()) return;
+      check();
+      const file = files.find(change => change.pathKey === pathKey);
+      if (!file) throw new BranchError(t('history.noWorktreeChanges'));
+      const caption = `${shortOid(head.oid)} → ${t('history.workingTree')}`;
+      await this.documents.open(repo, { ...file, caption, worktreeHead: head.oid }, request.signal, current);
+    } catch (error) {
+      if (current()) throw error;
+    } finally {
+      if (this.active('panelPreview', request)) this.requests.delete('panelPreview');
+    }
+  }
+
   async openDiff(token) {
     if (!this.canRead || typeof token !== 'string' || !/^\d+$/.test(token)) return;
     const tokens = this.selectionFiles.has(token) ? this.selectionFiles : this.snapshotFiles;
@@ -943,8 +988,18 @@ class GraphController {
         gbRef: message.ref, gbBranchRevision: message.revision
       });
       case 'branchToolbar': return this.onBranchToolbar?.(message.action);
-      case 'chooseRange': return this.comparison ? this.pickComparisonEndpoint('left') : this.ui.chooseRange();
+      case 'chooseRange': return this.comparison ? this.pickComparisonEndpoint('left') : this.ui.chooseRange({ anchor: 'range' });
       case 'chooseTarget': return this.pickComparisonEndpoint('right');
+      case 'panelSelection': {
+        const selection = this.panelSelection;
+        if (!selection || message.id !== selection.packet.id) return;
+        if (message.action === 'cancel') this.finishPanelSelection(selection);
+        else if (message.action === 'accept' && vscode.workspace.isTrusted) {
+          const result = selection.submit(message.value);
+          if (result !== undefined) this.finishPanelSelection(selection, result);
+        } else if (message.action === 'preview') return selection.preview?.(message.value);
+        return;
+      }
       case 'refresh': {
         if (this.endpointPick) return;
         const { repo, comparison } = this;
@@ -1046,9 +1101,9 @@ class GraphController {
 <main id="panes" class="panes" data-pane="log">
   <section class="log-pane" aria-label="${htmlText('history.graph')}">
 <header id="toolbar" class="toolbar" aria-label="${htmlText('history.toolbar')}">
-  <button id="range" class="control range" type="button" aria-haspopup="dialog" title="${htmlText('history.pickRange')}"><span class="codicon codicon-git-branch" aria-hidden="true"></span><span class="ellipsis">${escapeHtml(this.target?.label || 'HEAD')}</span></button>
+  <button id="range" class="control range" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="panel-choice" title="${htmlText('history.pickRange')}"><span class="codicon codicon-git-branch" aria-hidden="true"></span><span class="ellipsis">${escapeHtml(this.target?.label || 'HEAD')}</span></button>
   ${toolbarButton('swap', 'arrow-swap', 'history.swap', 'hidden')}
-  <button id="target" class="control range" type="button" aria-haspopup="dialog" title="${htmlText('history.selectTarget')}" hidden><span class="codicon codicon-git-branch" aria-hidden="true"></span><span class="ellipsis">${htmlText('history.selectTarget')}</span></button>
+  <button id="target" class="control range" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="panel-choice" title="${htmlText('history.selectTarget')}" hidden><span class="codicon codicon-git-branch" aria-hidden="true"></span><span class="ellipsis">${htmlText('history.selectTarget')}</span></button>
   <div class="toolbar-actions history-tools">
     ${toolbarButton('refresh', 'refresh', 'command.refresh')}
     ${toolbarButton('exit-compare', 'close', 'history.exitCompare', 'hidden')}
@@ -1077,11 +1132,24 @@ class GraphController {
           <button id="snapshot-tab" class="file-tab" type="button" role="tab" aria-controls="files" aria-selected="false" tabindex="-1" hidden><span class="file-tab-dot" aria-hidden="true"></span>${htmlText('history.fileDiff')}</button>
           <button id="commit-tab" class="file-tab" type="button" role="tab" aria-controls="files" aria-selected="true"><span class="file-tab-dot" aria-hidden="true"></span>${htmlText('history.commitFiles')}<span id="file-count" class="count-badge" aria-hidden="true" hidden></span></button>
         </div>
+        <strong id="worktree-pick-title" class="ellipsis" hidden></strong>
         <div class="toolbar-actions file-tools">
           ${this.filesLayout === 'tree' ? toolbarButton('file-layout', 'list-flat', 'history.viewList') : toolbarButton('file-layout', 'list-tree', 'history.viewTree')}
         </div>
       </div>
+      <div id="worktree-pick-controls" class="worktree-pick-controls" hidden>
+        <div id="worktree-pick-context" class="muted ellipsis"></div>
+        <input id="worktree-pick-search" type="search" autocomplete="off" spellcheck="false"
+          placeholder="${htmlText('history.searchChangedFiles')}" aria-label="${htmlText('history.searchChangedFiles')}">
+        <div id="worktree-pick-hint" class="muted"></div>
+      </div>
       <div id="files" class="scroll files" role="tabpanel" tabindex="-1" data-patch-limit="${MAX_PATCH_FILES}" aria-labelledby="commit-tab"></div>
+      <footer id="worktree-pick-footer" class="worktree-pick-footer" hidden>
+        <span id="worktree-pick-count" class="count-badge" role="status"></span>
+        <button id="worktree-pick-cancel" class="control" type="button">${htmlText('history.cancel')}</button>
+        <button id="worktree-pick-amend" class="control" type="button" hidden></button>
+        <button id="worktree-pick-accept" class="control primary" type="button"></button>
+      </footer>
       <footer id="snapshot-caption" class="snapshot-caption mono" hidden></footer>
     </div>
     <section id="details" class="details" aria-labelledby="detail-title">
@@ -1092,6 +1160,12 @@ class GraphController {
 </main>
   </section>
 </div>
+<section id="panel-choice" class="panel-choice" role="dialog" aria-labelledby="panel-choice-title" hidden>
+  <h2 id="panel-choice-title"></h2>
+  <input type="search" role="combobox" aria-expanded="true" aria-controls="panel-choice-options" aria-autocomplete="list"
+    autocomplete="off" spellcheck="false" placeholder="${htmlText('history.searchOptions')}" aria-label="${htmlText('history.searchOptions')}">
+  <div id="panel-choice-options" class="choice-options scroll" role="listbox" aria-labelledby="panel-choice-title" tabindex="-1"></div>
+</section>
 <dialog id="edit-dialog" class="edit-dialog" aria-labelledby="edit-title">
   <form id="edit-form">
     <h2 id="edit-title">${htmlText('history.editTitle')}</h2>
@@ -1110,6 +1184,7 @@ class GraphController {
 <script nonce="${nonce}" src="${asset('historyRows.js')}"></script>
 <script nonce="${nonce}" src="${asset('branches.js')}"></script>
 <script nonce="${nonce}" src="${asset('fileIcons.js')}"></script>
+<script nonce="${nonce}" src="${asset('panelChoice.js')}"></script>
 <script nonce="${nonce}" src="${asset('graph.js')}"></script>
 </body>
 </html>`;
