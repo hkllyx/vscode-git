@@ -7,7 +7,7 @@ const { RepoRegistry } = require('./model/repoModel');
 const { actions: branchActions, toolbarActions } = require('./panel/branchView');
 const { deleteRemoteBranch } = require('./views/branchDeletion');
 const { EditorActions } = require('./views/editorActions');
-const { refSections, sectionRefs, refAppearance } = require('./views/refPresentation');
+const { groupRefs, refAppearance } = require('./views/refPresentation');
 const { GraphController } = require('./panel/graphController');
 const { HistoryDocuments, SCHEME } = require('./panel/historyDocuments');
 const { HEADS } = require('./git/refs');
@@ -81,6 +81,8 @@ function activate(context) {
     if (node?.ref?.startsWith(HEADS)) return ui.renameBranch(node);
   });
   register('deleteBranch', node => node && ui.deleteBranch(node));
+  register('favoriteRef', (node, inPanel) => inPanel && history.setBranchFavorite(node, true));
+  register('unfavoriteRef', (node, inPanel) => inPanel && history.setBranchFavorite(node, false));
   register('copyRevision', context => history.commitCommand('copyRevision', context));
   register('cherryPick', context => history.commitCommand('cherryPick', context));
   register('checkoutRevision', context => history.commitCommand('checkoutRevision', context));
@@ -161,8 +163,8 @@ class WorkbenchActions {
   }
 
   async pickPanel(anchor, title, items, { active, search = true }) {
-    const packet = { kind: 'choice', anchor, title, active, search, items: items.map(({ label, description, detail, icon, separator, disabled }) =>
-      ({ label, description, detail, icon, separator, disabled })) };
+    const packet = { kind: 'choice', anchor, title, active, search, items: items.map(({ label, description, detail, icon, favorite, separator, disabled }) =>
+      ({ label, description, detail, icon, separator, disabled, ...(favorite ? { favorite } : {}) })) };
     return this.history.askPanelSelection(packet, index => {
       const item = Number.isInteger(index) && items[index];
       return item && !item.separator && !item.disabled ? item : undefined;
@@ -186,12 +188,14 @@ class WorkbenchActions {
       items.push({ ref: WORKTREE, label: t('history.workingTree'), description: description(WORKTREE), icon: 'folder' });
       if (current === 'HEAD' || exclude === 'HEAD') items.push({ ref: 'HEAD', label: 'HEAD', description: description('HEAD') });
     }
-    for (const { kind, label } of refSections({ remotes: !localOnly, tags })) {
-      const refs = sectionRefs(snapshot, kind).filter(item => item.oid && (side || item.ref !== exclude));
+    const favorites = this.history.branches.favorites(repo.id);
+    for (const { kind, label, refs } of groupRefs(snapshot, { remotes: !localOnly, tags, favorites,
+      include: item => Boolean(item.oid && (side || item.ref !== exclude)) })) {
       if (!refs.length) continue;
       items.push({ label, separator: true });
       items.push(...refs.map(item => ({
-        ref: item.ref, label: item.name, description: description(item.ref, item.oid), icon: refAppearance(item, head).icon
+        ref: item.ref, label: item.name, description: description(item.ref, item.oid),
+        icon: refAppearance(item, head).icon, favorite: kind === 'favorites'
       })));
     }
     const available = item => item.ref && item.ref !== exclude;
@@ -215,8 +219,9 @@ class WorkbenchActions {
     const ref = await new Promise(resolve => {
       picker.title = title;
       picker.matchOnDescription = true;
-      picker.items = items.map(({ separator, icon, ...item }) => ({ ...item,
-        ...(separator ? { kind: vscode.QuickPickItemKind.Separator } : {}), ...(icon ? { iconPath: new vscode.ThemeIcon(icon) } : {}) }));
+      picker.items = items.map(({ separator, icon, favorite, ...item }) => ({ ...item,
+        ...(separator ? { kind: vscode.QuickPickItemKind.Separator } : {}),
+        ...(icon ? { iconPath: new vscode.ThemeIcon(favorite && icon !== 'pass' ? 'star-full' : icon) } : {}) }));
       picker.activeItems = [picker.items[items.indexOf(active)]];
       let accepted;
       picker.onDidAccept(() => {

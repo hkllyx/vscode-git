@@ -46,7 +46,11 @@ button:disabled { color: var(--vscode-disabledForeground, var(--muted)); cursor:
 .codicon-filter { display: none; width: 14px; }
 .codicon-list-tree { display: none; width: 16px; font-size: 16px; }
 .codicon-list-flat { display: none; width: 16px; font-size: 16px; }
+.codicon-expand-all, .codicon-collapse-all { display: none; }
 .has-codicons .codicon { font: normal normal 14px/1 'VS Code Git Codicon'; }
+.has-codicons :is(.codicon-expand-all, .codicon-collapse-all) { display: inline-block; }
+.has-codicons .codicon-expand-all::before { content: '\eb95'; }
+.has-codicons .codicon-collapse-all::before { content: '\eac5'; }
 .has-codicons .codicon-tag::before { content: '\ea66'; }
 .has-codicons .codicon-warning::before { content: '\ea6c'; }
 .has-codicons .codicon-chevron-down::before { content: '\eab4'; }
@@ -137,14 +141,18 @@ button:disabled { color: var(--vscode-disabledForeground, var(--muted)); cursor:
 }
 .branch-row[aria-current='true'] { background: var(--vscode-list-inactiveSelectionBackground); color: var(--vscode-list-inactiveSelectionForeground, inherit); }
 .branch-row[aria-current='true']:focus { background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
-.branch-row[data-branch-kind='current']:not([aria-current]) .branch-icon { color: var(--vscode-charts-yellow, var(--warning)); }
-.branch-row .branch-icon, .branch-description { flex: 0 0 auto; }
+.branch-row:not([aria-current]) .codicon-pass { color: var(--vscode-charts-green, var(--vscode-foreground)); }
+.branch-row:not([aria-current]) .favorite-icon,
+.choice-option:not([aria-selected='true']) .favorite-icon { color: var(--vscode-charts-yellow, var(--warning)); }
+.branch-row .branch-icon, .branch-row .favorite-icon, .branch-description { flex: 0 0 auto; }
 .branch-description { color: var(--muted); font-size: .9em; }
 .branch-row[aria-current='true'] .branch-description { color: inherit; }
 .codicon-star-full::before { content: '★'; }
+.codicon-pass::before { content: '✓'; }
 .codicon-git-branch::before { content: '↳'; }
 .codicon-repo::before { content: '▣'; }
 .has-codicons .codicon-star-full::before { content: '\eb59'; }
+.has-codicons .codicon-pass::before { content: '\eba4'; }
 .has-codicons .codicon-git-branch::before { content: '\ea68'; }
 .has-codicons .codicon-repo::before { content: '\ea62'; }
 .codicon-cloud-download, .codicon-gear { display: none; }

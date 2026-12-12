@@ -8,13 +8,13 @@ const { fixture } = require('../test-support/gitFixture');
 const { parseRawDiff } = require('../src/git/parse');
 const { t: message } = require('../src/i18n');
 const { searchHistory } = require('../src/git/historySearch');
-const { orderRefs } = require('../src/git/refs');
+const { groupRefs } = require('../src/views/refPresentation');
 const { MAX_SELECTION, HistorySelection, historyTarget, combineChanges } = require('../src/panel/historyState');
 const { GraphLayout } = require('../src/graph/layout');
 
 const changes = async (repo, base) => repo.reads.commitFiles(base, await repo.reads.commit(base));
 
-test('refs are full, flat, current-first, ignore symbolic aliases, and include tags on request', async t => {
+test('refs are full, flat, sorted by name, ignore symbolic aliases, and include tags on request', async t => {
   const f = await fixture(t);
   const repo = await f.repo('refs');
   const oid = await repo.commit('first', { 'file': 'a' });
@@ -31,9 +31,9 @@ test('refs are full, flat, current-first, ignore symbolic aliases, and include t
   const hidden = await repo.reads.snapshot(repo.dirs, false);
   assert.equal(hidden.allRefs.some(ref => ref.kind === 'tag'), false);
   const shown = await repo.reads.snapshot(repo.dirs, true);
-  const ordered = orderRefs(shown.allRefs, shown.head.ref);
-  assert.deepEqual(ordered.filter(ref => ref.kind === 'remote').map(ref => ref.name), ['origin/feature/x/y', 'origin/main', 'upstream/main']);
-  assert.deepEqual(ordered.filter(ref => ref.kind === 'local').map(ref => ref.name), ['main', 'feature/x/y']);
+  const [locals, remotes] = groupRefs(shown, { tags: true });
+  assert.deepEqual(remotes.refs.map(ref => ref.name), ['origin/feature/x/y', 'origin/main', 'upstream/main']);
+  assert.deepEqual(locals.refs.map(ref => ref.name), ['feature/x/y', 'main']);
   assert.equal(shown.byRef.get('refs/tags/v1').oid, tagOnly);
   assert.equal(shown.byRef.get('refs/tags/nested').oid, tagOnly);
   assert.equal(shown.byRef.get('refs/tags/not-a-commit').oid, undefined);

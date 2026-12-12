@@ -63,7 +63,7 @@
     }
 
     function rowFor(item) {
-      const { ref, kind, label, icon, description, tooltip, accessibleLabel, trackingBadge } = item;
+      const { ref, kind, label, icon, description, tooltip, accessibleLabel, trackingBadge, favorite } = item;
       const row = button('branch-row', undefined, () => select(ref), tooltip);
       row.tabIndex = -1;
       row.dataset.branchRef = ref;
@@ -71,11 +71,12 @@
       row.setAttribute('aria-label', [accessibleLabel || label, !accessibleLabel && description, trackingBadge].filter(Boolean).join(' '));
       if (icon) row.append(codicon(icon, 'branch-icon'));
       row.append(el('span', 'ellipsis', label));
+      if (favorite) row.append(codicon('star-full', 'favorite-icon'));
       if (description) row.append(el('span', 'branch-description', description));
       if (trackingBadge) row.append(el('span', 'count-badge tracking-badge', trackingBadge));
       if (kind) {
         row.dataset.vscodeContext = JSON.stringify({ preventDefaultContextMenuItems: true, gbArea: 'branch',
-          gbBranchKind: kind, gbRepo: current.repoId, gbBranchRevision: current.revision, gbRef: ref });
+          gbBranchKind: kind, gbBranchFavorite: Boolean(favorite), gbRepo: current.repoId, gbBranchRevision: current.revision, gbRef: ref });
         if (canOpenHistory(kind)) row.addEventListener('dblclick', () => itemAction('openHistory', ref));
         row.addEventListener('contextmenu', () => select(ref, true));
       }
@@ -145,7 +146,7 @@
       list.scrollTop = scroll;
       if (sameRepo && active) {
         const focus = rows.get(active.branchRef) ?? [...list.querySelectorAll('summary')].find(node => node.dataset.branchSection === active.branchSection);
-        (focus ?? rows.get('HEAD'))?.focus({ preventScroll: true });
+        (focus?.closest('details:not([open])')?.firstElementChild ?? focus ?? rows.get('HEAD'))?.focus({ preventScroll: true });
       }
     };
   };

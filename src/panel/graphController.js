@@ -57,7 +57,7 @@ class GraphController {
     this.registry = registry;
     this.documents = documents;
     this.ui = ui;
-    this.branches = new BranchView(registry);
+    this.branches = new BranchView(registry, context.workspaceState);
     this.range = 'HEAD';
     this.filter = null;
     this.collapsedGroups = new Set();
@@ -370,6 +370,10 @@ class GraphController {
     this.comparison = undefined;
     this.collapsedGroups.clear();
     this.reset();
+  }
+
+  async setBranchFavorite(node, favorite) {
+    if (await this.branches.setFavorite(node, favorite)) this.send('branches', this.branches.packet());
   }
 
   meta() {
@@ -1194,6 +1198,8 @@ class GraphController {
         </div>
         <strong id="worktree-pick-title" class="ellipsis" hidden></strong>
         <div class="toolbar-actions file-tools">
+          ${toolbarButton('expand-files', 'expand-all', 'history.expandAllFiles', this.filesLayout === 'tree' ? 'disabled' : 'hidden disabled')}
+          ${toolbarButton('collapse-files', 'collapse-all', 'history.collapseAllFiles', this.filesLayout === 'tree' ? 'disabled' : 'hidden disabled')}
           ${this.filesLayout === 'tree' ? toolbarButton('file-layout', 'list-flat', 'history.viewList') : toolbarButton('file-layout', 'list-tree', 'history.viewTree')}
         </div>
       </div>

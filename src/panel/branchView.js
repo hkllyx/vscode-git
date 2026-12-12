@@ -2,8 +2,10 @@
 
 const { t } = require('../i18n');
 const { BranchError, shortOid } = require('../util/format');
-const { refSections, sectionRefs, refAppearance } = require('../views/refPresentation');
+const { groupRefs, refAppearance } = require('../views/refPresentation');
 
+const favoriteKinds = ['current', 'local', 'remote', 'tag', 'tagobject'];
+const favoriteActions = new Map([['favoriteRef', true], ['unfavoriteRef', false]]);
 const actions = new Map(Object.entries({
   openHistory: ['head', 'current', 'local', 'remote', 'tag'],
   checkout: ['local'], checkoutRemote: ['remote'], checkoutUpdate: ['local'],
@@ -11,8 +13,10 @@ const actions = new Map(Object.entries({
   compareWithCurrent: ['local', 'remote'], compareWithUpstream: ['current', 'local'], compareWith: ['current', 'local', 'remote'],
   mergeIntoCurrent: ['local', 'remote'], rebaseCurrent: ['local', 'remote'], newWorktree: ['current', 'local', 'remote'],
   pull: ['current', 'local'], push: ['current', 'local'], pullMerge: ['remote'], pullRebase: ['remote'],
-  copyBranchName: ['current', 'local', 'remote', 'tag', 'tagobject'], renameBranch: ['current', 'local'], deleteBranch: ['local', 'remote']
+  copyBranchName: favoriteKinds, renameBranch: ['current', 'local'], deleteBranch: ['local', 'remote'],
+  favoriteRef: favoriteKinds, unfavoriteRef: favoriteKinds
 }));
+const favoritesKey = repoId => `git-branch.favoriteRefs:${repoId}`;
 const toolbarActions = new Set(['selectRepository', 'fetchAll', 'showTags', 'hideTags']);
 const sameInputs = (a, b) => a?.every((value, i) => value === b[i]);
 
@@ -20,7 +24,7 @@ function refTooltip(name, tracking) {
   return [name, tracking && t('branch.upstreamLabel', { name: tracking.replace(/^refs\/(?:remotes|heads)\//, '') })].filter(Boolean).join('\n');
 }
 
-function branchRow(item, head) {
+function branchRow(item, head, favorite) {
   const { current, icon } = refAppearance(item, head);
   const nonCommitTag = item.kind === 'tag' && !item.oid;
   const kind = current ? 'current' : nonCommitTag ? 'tagobject' : item.oid ? item.kind : undefined;
@@ -28,20 +32,50 @@ function branchRow(item, head) {
   const { ahead, behind } = !item.upstreamGone && item.trackingCount || {};
   const trackingBadge = [ahead && `↑${ahead}`, behind && `↓${behind}`].filter(Boolean).join(' ');
   return {
-    ref: item.ref, label: item.name, kind, icon, tooltip,
-    accessibleLabel: [tooltip, current && t('branch.current'), nonCommitTag && t('branch.nonCommit')].filter(Boolean).join('\n'),
+    ref: item.ref, label: item.name, kind, icon, tooltip, favorite,
+    accessibleLabel: [tooltip, current && t('branch.current'), favorite && t('branch.favorited'),
+      nonCommitTag && t('branch.nonCommit')].filter(Boolean).join('\n'),
     description: item.upstreamGone ? '⚠' : nonCommitTag ? t('branch.nonCommit') : undefined,
     trackingBadge: trackingBadge || undefined
   };
 }
 
 class BranchView {
-  constructor(registry) { this.registry = registry; }
+  constructor(registry, storage) {
+    this.registry = registry;
+    this.storage = storage;
+    this.savedFavorites = new Map();
+  }
+
+  favorites(repoId) {
+    if (!this.savedFavorites.has(repoId)) {
+      const stored = repoId && this.storage?.get(favoritesKey(repoId));
+      this.savedFavorites.set(repoId, new Set(Array.isArray(stored) ? stored : []));
+    }
+    return this.savedFavorites.get(repoId);
+  }
+
+  async setFavorite({ repoId, ref }, favorite) {
+    const packet = this.packet();
+    const row = this.rows.get(ref);
+    if (!repoId || packet.repoId !== repoId || !favoriteKinds.includes(row?.kind) || row.favorite === favorite) return false;
+    const previous = this.favorites(repoId);
+    const next = new Set(previous);
+    if (favorite) next.add(ref); else next.delete(ref);
+    this.savedFavorites.set(repoId, next);
+    try { await this.storage?.update(favoritesKey(repoId), next.size ? [...next] : undefined); }
+    catch (error) {
+      if (this.favorites(repoId) === next) this.savedFavorites.set(repoId, previous);
+      throw error;
+    }
+    return true;
+  }
 
   packet() {
     const { active: repo, showTags, repositories, noRepositoryMessage } = this.registry;
     const snapshot = repo?.snapshot;
-    const key = [repo, snapshot, repo?.error, showTags, repositories?.size, repo ? undefined : noRepositoryMessage];
+    const favorites = this.favorites(repo?.id);
+    const key = [repo, snapshot, repo?.error, showTags, repositories?.size, repo ? undefined : noRepositoryMessage, favorites];
     if (sameInputs(this.key, key)) return this.current;
     this.key = key;
     const revision = (this.current?.revision ?? 0) + 1;
@@ -58,8 +92,8 @@ class BranchView {
       description: !head.oid ? t('branch.noCommits') : !head.ref ? shortOid(head.oid) : undefined,
       tooltip: refTooltip(head.ref?.slice('refs/heads/'.length) || headLabel, snapshot.byRef?.get(head.ref)?.upstream?.tracking)
     };
-    packet.sections = refSections({ tags: showTags }).map(({ kind, label }) => ({
-      kind, label, rows: sectionRefs(snapshot, kind).map(item => branchRow(item, head))
+    packet.sections = groupRefs(snapshot, { tags: showTags, favorites }).map(({ kind, label, refs }) => ({
+      kind, label, rows: refs.map(item => branchRow(item, head, favorites.has(item.ref)))
     }));
     for (const row of [packet.head, ...packet.sections.flatMap(section => section.rows)]) rows.set(row.ref, row);
     return packet;
@@ -68,11 +102,12 @@ class BranchView {
   resolve(action, context) {
     const packet = this.packet();
     const row = this.rows.get(context.gbRef);
-    if (packet.revision !== context.gbBranchRevision || packet.repoId !== context.gbRepo || !actions.get(action)?.includes(row?.kind)) {
+    if (packet.revision !== context.gbBranchRevision || packet.repoId !== context.gbRepo || !actions.get(action)?.includes(row?.kind) ||
+      (favoriteActions.has(action) && favoriteActions.get(action) === row.favorite)) {
       throw new BranchError(t('history.staleAction'));
     }
     return { repoId: packet.repoId, ref: row.ref };
   }
 }
 
-module.exports = { BranchView, actions, toolbarActions };
+module.exports = { BranchView, actions, favoriteActions, toolbarActions };

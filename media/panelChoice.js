@@ -63,7 +63,7 @@
       let section;
       for (const [index, item] of packet.items.entries()) {
         if (item.separator) { section = item.label; continue; }
-        const { label, description, detail, icon, disabled } = item;
+        const { label, description, detail, icon, disabled, favorite } = item;
         if (query && ![label, description, detail].some(value => value?.toLowerCase().includes(query))) continue;
         if (section) { root.append(el('div', 'choice-section muted', section)); section = undefined; }
         const row = el('div', 'choice-option', undefined, [label, description, detail].filter(Boolean).join('\n'));
@@ -78,6 +78,10 @@
         content.append(text);
         if (description) content.append(el('span', 'choice-description ellipsis muted', description));
         row.append(content);
+        if (favorite) {
+          row.append(codicon('star-full', 'favorite-icon'));
+          row.setAttribute('aria-label', [label, description, detail, t('branch.favorited')].filter(Boolean).join(' · '));
+        }
         if (disabled) row.setAttribute('aria-disabled', 'true');
         else {
           rows.set(index, row);

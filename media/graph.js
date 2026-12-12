@@ -33,6 +33,8 @@
   const fileTabs = [diffTab, changesTab];
   const fileCount = $('file-count');
   const fileLayout = $('file-layout');
+  const expandFiles = $('expand-files');
+  const collapseFiles = $('collapse-files');
   const activeFileTab = snapshot => snapshot ? diffTab : changesTab;
   const ROW = 28; // Must match --row-height in graph.css.
   const LANE = 12;
@@ -48,7 +50,7 @@
   };
   const state = { generation: 0, rows: [], entries: [], rowsByOid: new Map(), known: new Set(), meta: {}, badges: new Map(), page: {}, selection: {},
     selectedCommits: new Set(), filesById: new Map(),
-    directories: new Map(), parentViews: new Map(), fileMenus: new Map(), filesLayout: 'tree',
+    directories: new Map(), directoryDefaults: new Map(), parentViews: new Map(), fileMenus: new Map(), filesLayout: 'tree',
     selectedFiles: { commit: new Set(), snapshot: new Set() }, anchors: {}, snapshot: false, limit: FILE_BATCH, pageIntent: false };
 
   function el(tag, cls, text, title) {
@@ -507,8 +509,9 @@
           [end] = end.entries;
           label += `${separator}${end.name}`;
         }
-        const { entry, children } = fileFolder(label, key, state.directories.get(key) ?? true,
-          open => state.directories.set(key, open), end.iconPath, depth, folderControl?.(end, list, key));
+        const open = state.directories.get(key) ?? state.directoryDefaults.get(source) ?? true;
+        const { entry, children } = fileFolder(label, key, open,
+          expanded => state.directories.set(key, expanded), end.iconPath, depth, folderControl?.(end, list, key));
         fill(children, end, depth + 1);
         container.append(entry);
       }
@@ -543,7 +546,7 @@
 
   function renderParentGroup(root, group) {
     const { oid, subject, files: list } = group;
-    const view = state.parentViews.get(oid) || { open: false, limit: FILE_BATCH };
+    const view = state.parentViews.get(oid) || { open: state.directoryDefaults.get('commit') ?? false, limit: FILE_BATCH };
     state.parentViews.set(oid, view);
     const title = t('history.changesToParent', { parent: [short(oid), subject].filter(Boolean).join(' ') });
     const inTree = state.filesLayout === 'tree';
@@ -713,7 +716,8 @@
       const { previous } = worktreePick;
       worktreePick = undefined;
       pickFolders.clear();
-      for (const key of state.directories.keys()) if (key.startsWith('worktree-pick:')) state.directories.delete(key);
+      clearFileTreeOverrides('worktree-pick');
+      state.directoryDefaults.delete('worktree-pick');
       pickTitle.hidden = pickControls.hidden = pickFooter.hidden = true;
       $('file-tabs').hidden = false;
       files.setAttribute('role', 'tabpanel');
@@ -777,7 +781,12 @@
     fileLayout.lastElementChild.textContent = layoutLabel;
     fileLayout.firstElementChild.className = `codicon codicon-${state.filesLayout === 'tree' ? 'list-flat' : 'list-tree'}`;
     fileLayout.disabled = Boolean(meta.message);
-    if (worktreePick) { renderWorktreeFiles(); return; }
+    expandFiles.hidden = collapseFiles.hidden = state.filesLayout !== 'tree';
+    if (worktreePick) {
+      expandFiles.disabled = collapseFiles.disabled = !hasFileDirectories(worktreePick.visible);
+      renderWorktreeFiles();
+      return;
+    }
     const snapshot = Boolean(meta.compare && state.snapshot);
     const workingTree = Boolean(meta.compare?.workingTree);
     const multi = !snapshot && selection.selected?.length > 1;
@@ -786,6 +795,7 @@
     const merge = !snapshot && !multi && selection.detail?.parents.length > 1;
     const currentTab = snapshot ? 'snapshot' : 'commit';
     const parentGroups = merge ? selection.parentGroups || [] : [];
+    expandFiles.disabled = collapseFiles.disabled = Boolean(meta.message) || (!parentGroups.length && !hasFileDirectories(list));
     state.filesById = new Map(list.map(file => [file.id, file]));
     for (const group of parentGroups) for (const file of group.files) state.filesById.set(file.id, file);
     const active = document.activeElement;
@@ -996,6 +1006,23 @@
     const control = $(id);
     control.addEventListener('click', () => { if (!panelChoice.toggle(control)) send(intent); });
   }
+  const hasFileDirectories = list => list.some(file => file.path.includes('/'));
+
+  function clearFileTreeOverrides(source) {
+    for (const key of state.directories.keys()) if (key.startsWith(`${source}:`)) state.directories.delete(key);
+  }
+
+  function setFileTreeOpen(open) {
+    const source = files.dataset.tab;
+    if (state.filesLayout !== 'tree' || !source) return;
+    state.directoryDefaults.set(source, open);
+    clearFileTreeOverrides(source);
+    if (source === 'commit') for (const view of state.parentViews.values()) view.open = open;
+    renderFiles();
+  }
+
+  expandFiles.addEventListener('click', () => setFileTreeOpen(true));
+  collapseFiles.addEventListener('click', () => setFileTreeOpen(false));
   fileLayout.addEventListener('click', () => {
     state.filesLayout = state.filesLayout === 'tree' ? 'list' : 'tree';
     send('filesLayout', { layout: state.filesLayout });
@@ -1074,6 +1101,9 @@
         for (const key of state.directories.keys()) {
           if (!keepSnapshot || !key.startsWith('snapshot:')) state.directories.delete(key);
         }
+        for (const source of state.directoryDefaults.keys()) {
+          if (!keepSnapshot || source !== 'snapshot') state.directoryDefaults.delete(source);
+        }
         state.parentViews.clear();
         state.fileMenus.clear();
         clearFileSelection('commit');
@@ -1098,6 +1128,7 @@
     } else {
       if (generation !== state.generation || repoId !== state.repoId) return;
       switch (type) {
+        case 'branches': renderBranches(payload); return;
         case 'historyPaths': historyFilter.suggestions(payload); return;
         case 'append':
           for (const row of payload) { state.rows.push(row); state.known.add(row.oid); state.rowsByOid.set(row.oid, row); }

@@ -275,7 +275,7 @@ test('create from a branch shows the source, prefills its exact name and provide
   assert.deepEqual(await local.reads.head(), { ref: 'refs/heads/main', oid: headOid });
 });
 
-test('the history range picker stars the current branch and keeps native Local, Remote and optional Tags sections', async t => {
+test('the history range picker marks the current branch and keeps native Local, Remote and optional Tags sections', async t => {
   const f = await fixture(t);
   const local = await f.repo('local');
   const oid = await local.commit('source commit', { 'base.txt': 'base' });
@@ -305,8 +305,8 @@ test('the history range picker stars the current branch and keeps native Local, 
     assert.deepEqual(picker.items.map(item => item.label), ['HEAD', 'All Branches', 'Local', 'main', 'a-topic', 'Remote', 'origin/main']);
     assert.deepEqual(picker.items.filter(item => item.kind === -1).map(item => item.label), ['Local', 'Remote']);
     assert.deepEqual(picker.activeItems, [picker.items[3]]);
-    assert.equal(picker.activeItems[0].iconPath.id, 'star-full');
-    assert.deepEqual(picker.items.map(item => item.iconPath?.id), [undefined, undefined, undefined, 'star-full', 'git-branch', undefined, 'git-branch']);
+    assert.equal(picker.activeItems[0].iconPath.id, 'pass');
+    assert.deepEqual(picker.items.map(item => item.iconPath?.id), [undefined, undefined, undefined, 'pass', 'git-branch', undefined, 'git-branch']);
     assert.equal(picker.activeItems[0].description, undefined);
     assert.equal(picker.items[0].description, undefined);
     assert.equal(picker.matchOnDescription, true);
@@ -344,7 +344,7 @@ test('the history range picker stars the current branch and keeps native Local, 
   history.range = 'HEAD';
   scenario = picker => {
     assert.equal(picker.activeItems[0].ref, 'HEAD');
-    assert.ok(!picker.items.some(item => item.iconPath?.id === 'star-full'));
+    assert.ok(!picker.items.some(item => item.iconPath?.id === 'pass'));
     picker.hide();
   };
   await history.ui.chooseRange();
@@ -374,7 +374,7 @@ test('comparison, history, checkout and push share the native ref layout but con
           assert.equal(this.activeItems[0]?.label, focus);
           for (const item of this.items.filter(item => item.kind !== -1 && !['HEAD', 'All Branches'].includes(item.label))) {
             assert.equal(item.description, shortHashes ? oid.slice(0, 8) : roles[item.label]);
-            assert.equal(item.iconPath?.id, ({ main: 'star-full', v1: 'tag', 'Working Tree': 'folder' })[item.label] ?? 'git-branch');
+            assert.equal(item.iconPath?.id, ({ main: 'pass', v1: 'tag', 'Working Tree': 'folder' })[item.label] ?? 'git-branch');
           }
           if (unavailable) {
             this.selectedItems = [this.items.find(item => item.label === unavailable)];
@@ -865,6 +865,7 @@ test('panel repository, range, and branch context pickers share grouped choices 
   await local.git('branch', 'topic');
   await local.git('tag', 'v1');
   const seen = [];
+  let withFavorites = false;
   const action = await workbench(local, {
     createQuickPick: () => assert.fail('a panel entry must not open native Quick Pick'),
     showQuickPick: () => assert.fail('the repository toolbar must stay in the panel'),
@@ -879,10 +880,11 @@ test('panel repository, range, and branch context pickers share grouped choices 
         return 1;
       }
       if (packet.anchor === 'range') {
-        assert.deepEqual(packet.items.filter(item => item.separator).map(item => item.label), ['Local', 'Tags']);
-        assert.equal(packet.items[packet.active].label, 'HEAD');
-        assert.equal(packet.items[packet.active].description, 'Follow the checked-out branch');
-        assert.equal(packet.items.find(item => item.label === 'main').icon, 'star-full');
+        assert.deepEqual(packet.items.filter(item => item.separator).map(item => item.label), withFavorites ? ['Favorites', 'Local'] : ['Local', 'Tags']);
+        assert.equal(packet.items[packet.active].label, withFavorites ? 'v1' : 'HEAD');
+        if (!withFavorites) assert.equal(packet.items[packet.active].description, 'Follow the checked-out branch');
+        else assert.equal(packet.items.find(item => item.label === 'v1').favorite, true);
+        assert.equal(packet.items.find(item => item.label === 'main').icon, 'pass');
         return packet.items.findIndex(item => item.label === 'v1');
       }
       assert.equal(packet.items.find(item => item.label === 'topic').disabled, true);
@@ -904,7 +906,10 @@ test('panel repository, range, and branch context pickers share grouped choices 
   await action('compareWith', branchContext(action, 'refs/heads/topic'));
   assert.equal(history.comparison.left.ref, 'refs/heads/topic');
   assert.equal(history.comparison.right.worktree, true);
-  assert.deepEqual(seen, ['repository', 'range', 'branch:refs/heads/topic']);
+  await history.branches.setFavorite({ repoId: main.id, ref: 'refs/tags/v1' }, true);
+  withFavorites = true;
+  await history.ui.chooseRange({ anchor: 'range' });
+  assert.deepEqual(seen, ['repository', 'range', 'branch:refs/heads/topic', 'range']);
 });
 
 test('panel selections reject stale and malformed responses and cancel in-flight prompts', async () => {
@@ -1066,18 +1071,21 @@ test('the Git panel contributes a single Webview with the expected native branch
   assert.equal(contributes.menus['view/item/context'], undefined);
   assert.ok(!contributes.commands.some(item => ['git-branch.find', 'git-branch.create'].includes(item.command)));
   const menu = contributes.menus['webview/context'].filter(item => item.when.includes('gbArea == branch'));
-  const menuFor = kind => menu.filter(item => {
+  const menuFor = (kind, favorite = false) => menu.filter(item => {
+    const state = /gbBranchFavorite == (true|false)/.exec(item.when)?.[1];
+    if (state !== undefined && state !== String(favorite)) return false;
     const [, exactly, alternatives] = /gbBranchKind (?:== ([a-z]+)|=~ \/\^\(([a-z|]+)\)\$\/)$/u.exec(item.when);
     return exactly === kind || alternatives?.split('|').includes(kind);
   }).sort((a, b) => a.group.localeCompare(b.group)).map(item => item.command.slice('git-branch.'.length));
-  assert.deepEqual(menuFor('current'), ['openHistory', 'createFrom', 'compareWithUpstream', 'compareWith', 'newWorktree', 'pull', 'push', 'copyBranchName', 'renameBranch']);
+  assert.deepEqual(menuFor('current'), ['openHistory', 'createFrom', 'compareWithUpstream', 'compareWith', 'newWorktree', 'pull', 'push', 'copyBranchName', 'renameBranch', 'favoriteRef']);
   assert.deepEqual(menuFor('local'), ['openHistory', 'checkout', 'checkoutUpdate', 'createFrom', 'compareWithCurrent', 'compareWithUpstream', 'compareWith',
-    'mergeIntoCurrent', 'rebaseCurrent', 'newWorktree', 'pull', 'push', 'copyBranchName', 'renameBranch', 'deleteBranch']);
+    'mergeIntoCurrent', 'rebaseCurrent', 'newWorktree', 'pull', 'push', 'copyBranchName', 'renameBranch', 'deleteBranch', 'favoriteRef']);
   assert.deepEqual(menuFor('remote'), ['openHistory', 'checkoutRemote', 'createFrom', 'compareWithCurrent', 'compareWith',
-    'mergeIntoCurrent', 'rebaseCurrent', 'newWorktree', 'pullMerge', 'pullRebase', 'copyBranchName', 'deleteBranch']);
+    'mergeIntoCurrent', 'rebaseCurrent', 'newWorktree', 'pullMerge', 'pullRebase', 'copyBranchName', 'deleteBranch', 'favoriteRef']);
   assert.deepEqual(menuFor('head'), ['openHistory']);
-  assert.deepEqual(menuFor('tag'), ['openHistory', 'copyBranchName']);
-  assert.deepEqual(menuFor('tagobject'), ['copyBranchName']);
+  assert.deepEqual(menuFor('tag'), ['openHistory', 'copyBranchName', 'favoriteRef']);
+  assert.deepEqual(menuFor('tag', true), ['openHistory', 'copyBranchName', 'unfavoriteRef']);
+  assert.deepEqual(menuFor('tagobject'), ['copyBranchName', 'favoriteRef']);
   assert.deepEqual(menuFor('section'), []);
   const catalog = require('../package.nls.json');
   const label = command => catalog[contributes.commands.find(item => item.command === `git-branch.${command}`).title.slice(1, -1)];
@@ -1913,10 +1921,51 @@ test('history HTML embeds Codicons and restricts file-icon fonts to the Webview 
     assert.match(html, /<dialog id="filter-date-picker"[\s\S]*data-days="30"[\s\S]*id="filter-date-months"[\s\S]*id="filter-date-apply"[\s\S]*<\/dialog>\s*<span id="filter-error"/);
     assert.doesNotMatch(html, /id="(?:commit-columns|filter-message|filter-date|filter-from|filter-to|filter-preset)"/);
     assert.doesNotMatch(html, /id="log-title"/);
+    assert.match(html, /id="expand-files"[^>]*aria-label="Expand All"[^>]*disabled[\s\S]*id="collapse-files"[^>]*aria-label="Collapse All"[^>]*disabled[\s\S]*id="file-layout"/);
     assert.match(html, /id="files"[\s\S]*<footer id="snapshot-caption"[\s\S]*<section id="details" class="details"[\s\S]*<h2[^>]*><button id="detail-title"[^>]*aria-expanded="true" aria-controls="detail-content"/);
     assert.match(html, /id="detail-content" class="detail-content scroll" tabindex="0"/);
     assert.match(html, /src="media\/historyRows\.js"[\s\S]*src="media\/graph\.js"/);
   }
+});
+
+test('branch and tag favorites are sorted, persisted per repository, and guarded by the current branch packet', async () => {
+  const oid = 'a'.repeat(40);
+  const makeRef = (prefix, name, kind) => ({ ref: `refs/${prefix}/${name}`, name, kind, oid });
+  const current = makeRef('heads', 'z-main', 'local');
+  const other = makeRef('heads', 'a-topic', 'local');
+  const remote = makeRef('remotes', 'origin/a-topic', 'remote');
+  const tag = makeRef('tags', 'a-topic', 'tag');
+  const snapshot = { head: current, allRefs: [current, tag, remote, other] };
+  const repo = { id: 'one', snapshot };
+  const registry = { active: repo, showTags: true };
+  const stored = new Map();
+  const storage = { get: key => stored.get(key), update: async (key, value) => stored.set(key, value) };
+  const view = new BranchView(registry, storage);
+  const context = (ref, revision = view.packet().revision) => ({ gbRef: ref, gbRepo: repo.id, gbBranchRevision: revision });
+  const add = ref => view.setFavorite(view.resolve('favoriteRef', context(ref)), true);
+  const first = view.packet();
+  assert.deepEqual(first.sections[0].rows.map(row => row.label), ['a-topic', 'z-main']);
+  assert.throws(() => view.resolve('favoriteRef', context('HEAD')));
+  for (const { ref } of [current, tag, remote]) assert.equal(await add(ref), true);
+  const packet = view.packet();
+  const [{ kind, rows }, local] = packet.sections;
+  assert.equal(kind, 'favorites');
+  assert.deepEqual(rows.map(row => [row.ref, row.icon, row.favorite]), [
+    [tag.ref, 'tag', true], [remote.ref, 'git-branch', true], [current.ref, 'pass', true]
+  ]);
+  assert.deepEqual(local.rows.map(row => row.ref), [other.ref]);
+  assert.equal(packet.sections.flatMap(section => section.rows).length, snapshot.allRefs.length);
+  assert.throws(() => view.resolve('favoriteRef', context(current.ref)));
+  assert.throws(() => view.resolve('unfavoriteRef', context(current.ref, first.revision)));
+  registry.showTags = false;
+  assert.ok(!view.packet().sections[0].rows.some(row => row.ref === tag.ref));
+  registry.showTags = true;
+  assert.deepEqual(new BranchView(registry, storage).packet().sections[0].rows, rows);
+  registry.active = { ...repo, id: 'two' };
+  assert.equal(view.packet().sections[0].kind, 'local');
+  registry.active = repo;
+  assert.equal(await view.setFavorite(view.resolve('unfavoriteRef', context(tag.ref)), false), true);
+  assert.equal(new BranchView(registry, storage).packet().sections.at(-1).rows[0].favorite, false);
 });
 
 test('branch hovers retain name, tracking and current-branch accessibility in the Webview packet', t => {
@@ -1947,7 +1996,7 @@ test('branch hovers retain name, tracking and current-branch accessibility in th
       assert.equal(row.kind, kind);
       assert.equal(row.tooltip, details.join('\n'));
       if (kind === 'current') assert.equal(row.accessibleLabel, [...details, message('branch.current')].join('\n'));
-      assert.equal(row.icon, kind === 'current' ? 'star-full' : kind === 'tag' ? 'tag' : kind === 'head' ? undefined : 'git-branch');
+      assert.equal(row.icon, kind === 'current' ? 'pass' : kind === 'tag' ? 'tag' : kind === 'head' ? undefined : 'git-branch');
       assert.equal(row.description, undefined);
       assert.equal(row.trackingBadge, kind === 'local' ? '↑2 ↓1' : undefined);
     }

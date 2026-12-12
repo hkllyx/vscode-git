@@ -58,13 +58,14 @@ assert.deepEqual(contributes.keybindings, [
   { command: 'git-branch.editDiffSource', key: 'f4',
     when: 'isInDiffEditor && editorTextFocus && resourceScheme == git-branch-history && isWorkspaceTrusted' }
 ]);
-const { actions } = require('../src/panel/branchView');
+const { actions, favoriteActions } = require('../src/panel/branchView');
 const branchScope = '(webview == git-branch.log || webviewId == git-branch.log) && gbArea == branch && gbBranchKind ';
 const branchMenus = contributes.menus['webview/context'].filter(item => item.when.includes('gbArea == branch'));
 assert.deepEqual(branchMenus.map(item => item.command), [...actions.keys()].map(action => `git-branch.${action}`));
-for (const [index, kinds] of [...actions.values()].entries()) {
+for (const [index, [action, kinds]] of [...actions].entries()) {
   const condition = kinds.length === 1 ? `== ${kinds[0]}` : `=~ /^(${kinds.join('|')})$/`;
-  assert.equal(branchMenus[index].when, branchScope + condition);
+  const scope = favoriteActions.has(action) ? branchScope.replace('gbBranchKind', `gbBranchFavorite == ${!favoriteActions.get(action)} && gbBranchKind`) : branchScope;
+  assert.equal(branchMenus[index].when, scope + condition);
 }
 for (const container of contributes.viewsContainers.panel) {
   assert.match(container.id, /^[0-9A-Za-z_-]+$/);
